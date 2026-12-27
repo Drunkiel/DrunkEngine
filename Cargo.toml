@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = [
+    "engine/engine_core",
+    "engine/engine_editor",
+    "engine/engine_project",
+    "engine/engine_renderer",
+    "engine/engine_scene",
+    "engine/engine_scripting",
+    "editor/editor_tools",
+    "editor/editor_app",
+    "plugins/sample_plugin",
+]
+default-members = ["editor/editor_app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# Required by egui 0.36 and egui_dock 0.21.
+rust-version = "1.95"
+
+[workspace.dependencies]
+engine_core = { path = "engine/engine_core" }
+engine_editor = { path = "engine/engine_editor" }
+engine_project = { path = "engine/engine_project" }
+engine_renderer = { path = "engine/engine_renderer" }
+engine_scene = { path = "engine/engine_scene" }
+engine_scripting = { path = "engine/engine_scripting" }
+editor_tools = { path = "editor/editor_tools" }
+sample_plugin = { path = "plugins/sample_plugin" }
+
+# The four egui crates must be upgraded together.
+# See docs/architecture/0002-ui-and-vulkan-stack.md.
+egui = "0.36"
+egui-winit = "0.36"
+egui_dock = "0.21.1"
+egui-ash-renderer = "0.13"
+
+ash = "0.38"
+ash-window = "0.13"
+# bevy_reflect implements reflection for one version of glam, which must match.
+bevy_ecs = { version = "0.20", default-features = false, features = ["std", "bevy_reflect"] }
+bevy_reflect = { version = "0.20", default-features = false, features = ["std", "glam"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+glam = { version = "0.33", features = ["bytemuck"] }
+libloading = "0.8"
+log = "0.4"
+naga = { version = "30.0", features = ["wgsl-in", "spv-out"] }
+raw-window-handle = "0.6"
+rfd = "0.18"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+trash = "5.3"
+winit = "0.30"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "warn"

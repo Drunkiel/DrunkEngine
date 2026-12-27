@@ -1,0 +1,233 @@
+//! Components of the engine.
+
+use bevy_ecs::{component::Component, resource::Resource};
+use bevy_reflect::{Reflect, std_traits::ReflectDefault};
+use glam::camera::lh::proj::directx::perspective;
+use glam::{EulerRot, Mat4, Quat, Vec3};
+
+use crate::mesh::PrimitiveMesh;
+
+/// An sRGB color, as shown in color pickers. Every channel is from 0 to 1.
+#[derive(Clone, Copy, Debug, PartialEq, Reflect)]
+#[reflect(Default)]
+pub struct Color {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
+impl Color {
+    pub const WHITE: Self = Self::new(1.0, 1.0, 1.0);
+
+    pub const fn new(r: f32, g: f32, b: f32) -> Self {
+        Self { r, g, b }
+    }
+
+    /// The color in the linear space used for lighting.
+    pub fn to_linear(self) -> Vec3 {
+        let channel = |value: f32| {
+            let value = value.clamp(0.0, 1.0);
+            if value <= 0.040_45 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        Vec3::new(channel(self.r), channel(self.g), channel(self.b))
+    }
+}
+
+impl Default for Color {
+    fn default() -> Self {
+        Self::WHITE
+    }
+}
+
+/// Position, rotation and scale relative to the parent. Every game object has one.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Reflect)]
+#[reflect(Default)]
+pub struct Transform {
+    pub position: Vec3,
+    /// Euler angles in degrees, applied in the order Z, X, Y.
+    ///
+    /// Stored as angles rather than as a quaternion, so that values typed in the
+    /// Inspector stay as they are.
+    pub rotation: Vec3,
+    pub scale: Vec3,
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self {
+            position: Vec3::ZERO,
+            rotation: Vec3::ZERO,
+            scale: Vec3::ONE,
+        }
+    }
+}
+
+impl Transform {
+    pub fn from_position(position: Vec3) -> Self {
+        Self {
+            position,
+            ..Self::default()
+        }
+    }
+
+    pub fn quaternion(&self) -> Quat {
+        let [x, y, z] = self.rotation.to_array().map(f32::to_radians);
+        Quat::from_euler(EulerRot::YXZ, y, x, z)
+    }
+
+    pub fn set_quaternion(&mut self, rotation: Quat) {
+        let (y, x, z) = rotation.normalize().to_euler(EulerRot::YXZ);
+        // Removes noise like 89.99999 that would end up in scene files.
+        self.rotation = Vec3::new(x, y, z).map(|angle| round(angle.to_degrees(), 1e4));
+    }
+
+    pub fn matrix(&self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(self.scale, self.quaternion(), self.position)
+    }
+
+    /// The closest transform to a matrix. Shear, which rotated children of
+    /// unevenly scaled parents can have, is lost.
+    pub fn from_matrix(matrix: Mat4) -> Self {
+        let (scale, rotation, position) = matrix.to_scale_rotation_translation();
+        let mut transform = Self {
+            position: position.map(|v| round(v, 1e5)),
+            rotation: Vec3::ZERO,
+            scale: scale.map(|v| round(v, 1e5)),
+        };
+        transform.set_quaternion(rotation);
+        transform
+    }
+}
+
+fn round(value: f32, steps: f32) -> f32 {
+    // Adding zero turns -0 into 0.
+    (value * steps).round() / steps + 0.0
+}
+
+/// Draws a mesh at the position of the object.
+#[derive(Component, Clone, Debug, Default, PartialEq, Reflect)]
+#[reflect(Default)]
+pub struct MeshRenderer {
+    pub mesh: PrimitiveMesh,
+    pub color: Color,
+}
+
+/// Shows the scene in the Game view, looking along its Z axis.
+#[derive(Component, Clone, Debug, PartialEq, Reflect)]
+#[reflect(Default)]
+pub struct Camera {
+    /// Vertical angle in degrees.
+    #[reflect(@1.0..=179.0_f32)]
+    pub field_of_view: f32,
+    #[reflect(@0.001..=1000.0_f32)]
+    pub near_plane: f32,
+    #[reflect(@0.01..=100_000.0_f32)]
+    pub far_plane: f32,
+    pub background: Color,
+    /// The active camera with the highest priority is used.
+    pub priority: i32,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            field_of_view: 60.0,
+            near_plane: 0.3,
+            far_plane: 1000.0,
+            background: Color::new(0.19, 0.3, 0.47),
+            priority: 0,
+        }
+    }
+}
+
+impl Camera {
+    pub fn projection(&self, aspect_ratio: f32) -> Mat4 {
+        let near = self.near_plane.max(0.001);
+        perspective(
+            self.field_of_view.clamp(1.0, 179.0).to_radians(),
+            aspect_ratio.max(0.001),
+            near,
+            self.far_plane.max(near + 0.001),
+        )
+    }
+}
+
+/// Light from one direction, like the sun: the Z axis of the object.
+/// Only the first active one in the hierarchy is used.
+#[derive(Component, Clone, Debug, PartialEq, Reflect)]
+#[reflect(Default)]
+pub struct DirectionalLight {
+    pub color: Color,
+    #[reflect(@0.0..=100.0_f32)]
+    pub intensity: f32,
+}
+
+impl Default for DirectionalLight {
+    fn default() -> Self {
+        Self {
+            color: Color::new(1.0, 0.957, 0.839),
+            intensity: 1.0,
+        }
+    }
+}
+
+/// Time in the running game, for use in systems.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct Time {
+    /// Seconds since the previous update.
+    pub delta: f32,
+    /// Seconds since the game started.
+    pub elapsed: f64,
+    /// How fast time passes; 0 stops it.
+    pub scale: f64,
+}
+
+impl Default for Time {
+    fn default() -> Self {
+        Self {
+            delta: 0.0,
+            elapsed: 0.0,
+            scale: 1.0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotation_order_matches_unity() {
+        let transform = Transform {
+            rotation: Vec3::new(30.0, 40.0, 50.0),
+            ..Default::default()
+        };
+        let expected = Quat::from_rotation_y(40_f32.to_radians())
+            * Quat::from_rotation_x(30_f32.to_radians())
+            * Quat::from_rotation_z(50_f32.to_radians());
+        assert!(transform.quaternion().angle_between(expected) < 1e-3);
+    }
+
+    #[test]
+    fn matrix_round_trip() {
+        let transform = Transform {
+            position: Vec3::new(1.5, -2.0, 3.0),
+            rotation: Vec3::new(30.0, 40.0, 50.0),
+            scale: Vec3::new(1.0, 2.0, 3.0),
+        };
+        let result = Transform::from_matrix(transform.matrix());
+        assert!(result.position.abs_diff_eq(transform.position, 1e-3));
+        assert!(result.rotation.abs_diff_eq(transform.rotation, 1e-2));
+        assert!(result.scale.abs_diff_eq(transform.scale, 1e-3));
+    }
+
+    #[test]
+    fn colors_are_converted_to_linear() {
+        assert_eq!(Color::WHITE.to_linear(), Vec3::ONE);
+        assert!((Color::new(0.5, 0.0, 0.0).to_linear().x - 0.214).abs() < 1e-3);
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "editor_tools"
+description = "Editor windows shipped with the engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json.workspace = true
+egui.workspace = true
+engine_core.workspace = true
+engine_editor.workspace = true
+log.workspace = true

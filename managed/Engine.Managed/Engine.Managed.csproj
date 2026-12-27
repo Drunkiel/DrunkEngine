@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Creates the runtimeconfig.json that the engine starts .NET with. -->
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Engine.API/Engine.API.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,120 @@
+# ==========================================
+# Rust / Cargo
+# ==========================================
+
+/target/
+**/*.rs.bk
+*.pdb
+
+# Cargo backup files
+Cargo.lock.bak
+
+# ==========================================
+# Build artifacts / Binaries
+# ==========================================
+
+/debug/
+/release/
+/build/
+*.so
+*.dylib
+*.dll
+*.exe
+*.bin
+
+# ==========================================
+# Rust Analyzer / IDE
+# ==========================================
+
+.rustc_info.json
+
+# ==========================================
+# Visual Studio Code / VSCodium
+# ==========================================
+
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+!.vscode/launch.json
+!.vscode/tasks.json
+
+# ==========================================
+# JetBrains IDEs
+# ==========================================
+
+.idea/
+*.iml
+
+# ==========================================
+# Linux / Desktop
+# ==========================================
+
+*~
+.DS_Store
+.Trash-*
+.directory
+*.swp
+*.swo
+*.tmp
+
+# ==========================================
+# Logs
+# ==========================================
+
+*.log
+logs/
+
+# ==========================================
+# Environment / Secrets
+# ==========================================
+
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+credentials/
+
+# ==========================================
+# Claude Code
+# ==========================================
+
+# Local Claude configuration
+.claude/settings.local.json
+.claude/*.local.md
+
+# Claude temporary and debug files
+.claude/debug/
+.claude/projects/
+.claude/file-history/
+.claude/todos/
+.claude/plans/
+.claude/statsig/
+.claude/cache/
+
+# Claude-generated temporary files
+CLAUDE.local.md
+CLAUDE.*.local.md
+CLAUDE.md
+
+# ==========================================
+# Other AI assistant temporary files
+# ==========================================
+
+# Cursor local configuration
+.cursor/
+
+# Copilot local instructions
+.github/copilot-instructions.local.md
+
+# ==========================================
+# Temporary files
+# ==========================================
+
+.cache/
+.temp/
+tmp/
+temp/
+*.bak
+*.old

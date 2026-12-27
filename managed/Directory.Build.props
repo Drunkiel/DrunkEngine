@@ -1,0 +1,15 @@
+<Project>
+  <!-- The build script of engine_scripting sets EngineTargetFramework and
+       EngineObjPath. The defaults are for opening the projects in an IDE. -->
+  <PropertyGroup>
+    <EngineTargetFramework Condition="'$(EngineTargetFramework)' == ''">net11.0</EngineTargetFramework>
+    <TargetFramework>$(EngineTargetFramework)</TargetFramework>
+    <BaseIntermediateOutputPath Condition="'$(EngineObjPath)' != ''">$(EngineObjPath)/$(MSBuildProjectName)/</BaseIntermediateOutputPath>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <NuGetAudit>false</NuGetAudit>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+</Project>

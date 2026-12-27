@@ -1,0 +1,62 @@
+# Architecture overview
+
+## Crates
+
+```text
+editor_app ──► editor_tools ───► engine_editor ──► engine_core
+    │                               ▲  │  │
+    ├────────► sample_plugin ───────┘  │  └──► engine_renderer ──► engine_scene
+    │                                  │                               │
+    └────────► engine_renderer         └─────► engine_project ◄────────┘
+```
+
+`engine_editor` also uses `engine_scripting`, which runs C# and depends on
+`engine_scene` and `engine_project`. It uses `engine_scene` directly, `editor_app` uses
+`engine_editor` and `engine_core`, and `editor_tools` uses `engine_core`.
+`engine_editor` needs `engine_renderer` only for the description of viewports.
+
+| Crate | Responsibility | Must not |
+|---|---|---|
+| `engine_core` | Services for all modules | depend on UI or graphics |
+| `engine_scene` | Objects, components, scene files, meshes, what to draw | depend on UI or Vulkan |
+| `engine_scripting` | Compiling and running C# scripts, access of scripts to the scene | depend on UI |
+| `engine_project` | Project files, assets and settings | contain UI code |
+| `engine_renderer` | All Vulkan code | know about editor windows or change scenes |
+| `engine_editor` | Window API, docking, menus, settings pages, theme, selection, undo, play mode | know specific tools, create OS windows or use Vulkan |
+| `editor_tools` | Built-in windows | use anything but the public API |
+| `managed/Engine.API` | What games use in C# | show how the engine works inside |
+| `managed/Engine.Managed` | Entry points for `engine_scripting`, loading of scripts | be used by games |
+| `editor_app` | OS windows, event loop, extension list | contain tools |
+| `sample_plugin` | Example extension | |
+
+## One frame
+
+Every OS window is drawn on its own:
+
+1. `editor_app` receives a redraw request for an OS window and passes its input to
+   egui.
+2. `Editor::ui` draws the host of that window: its docked windows and, in the main
+   window, also the menu and status bar.
+3. For each visible tab, the window manager calls `EditorWindow::toolbar` and
+   `EditorWindow::ui`.
+4. Commands queued by windows are applied, then events are sent to all windows.
+5. `engine_renderer` draws the scenes that windows asked for to textures, then the
+   interface with those textures, using Vulkan.
+6. `editor_app` creates or closes OS windows if the hosts have changed.
+
+While the game is playing, the editor also advances it before drawing:
+
+1. Scripts: new ones start, then FixedUpdate as often as needed, Update, coroutines.
+2. Systems written in Rust.
+3. Scripts: LateUpdate; then destroyed objects are removed.
+
+In the main window the editor also compiles changed scripts, and records
+changes for Undo once the user has finished them.
+
+The editor sleeps until there is input or egui asks for another frame. While the
+game is playing it draws continuously.
+
+## Coordinates
+
+As in Unity: left-handed, Y up, Z forward, one unit is one metre. Rotations are in
+degrees and applied in the order Z, X, Y.

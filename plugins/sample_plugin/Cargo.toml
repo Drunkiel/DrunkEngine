@@ -1,0 +1,17 @@
+[package]
+name = "sample_plugin"
+description = "Example of an editor extension."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bevy_ecs.workspace = true
+bevy_reflect.workspace = true
+engine_editor.workspace = true
+log.workspace = true
+serde.workspace = true

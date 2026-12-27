@@ -1,0 +1,21 @@
+[package]
+name = "editor_app"
+description = "Editor application: OS window, event loop and extension list."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+editor_tools.workspace = true
+egui.workspace = true
+egui-winit.workspace = true
+engine_core.workspace = true
+engine_editor.workspace = true
+engine_renderer.workspace = true
+log.workspace = true
+sample_plugin.workspace = true
+winit.workspace = true

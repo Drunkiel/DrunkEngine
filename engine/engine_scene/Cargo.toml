@@ -1,0 +1,20 @@
+[package]
+name = "engine_scene"
+description = "Scenes: game objects, components and their storage. Contains no UI or Vulkan code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bevy_ecs.workspace = true
+bevy_reflect.workspace = true
+bytemuck.workspace = true
+engine_project.workspace = true
+glam.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "engine_core"
+description = "Engine services shared by every module. Contains no UI code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+log.workspace = true

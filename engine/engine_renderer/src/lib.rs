@@ -1,0 +1,21 @@
+//! Vulkan renderer.
+//!
+//! This is the only crate that talks to Vulkan. It draws the editor UI, and scenes
+//! into textures that the UI shows.
+//!
+//! Vulkan objects are wrapped in small types that destroy them on drop. Child
+//! objects hold an `Rc` to their parent, so parents always outlive children.
+
+mod device;
+mod error;
+mod frame;
+mod instance;
+mod memory;
+mod renderer;
+mod scene_pass;
+mod surface;
+mod swapchain;
+
+pub use error::RendererError;
+pub use renderer::{RenderOutcome, Renderer, UiFrame, ViewportFrame};
+pub use surface::SurfaceTarget;

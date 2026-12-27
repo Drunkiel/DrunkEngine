@@ -1,0 +1,23 @@
+[package]
+name = "engine_editor"
+description = "Extensible editor window system."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json.workspace = true
+egui.workspace = true
+egui_dock.workspace = true
+engine_core.workspace = true
+engine_project.workspace = true
+engine_renderer.workspace = true
+engine_scene.workspace = true
+engine_scripting.workspace = true
+log.workspace = true
+rfd.workspace = true
+serde.workspace = true
