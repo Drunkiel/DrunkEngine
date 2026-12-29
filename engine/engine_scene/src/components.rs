@@ -1,11 +1,18 @@
 //! Components of the engine.
 
-use bevy_ecs::{component::Component, resource::Resource};
+use bevy_ecs::{
+    component::Component, entity::Entity, hierarchy::ChildOf, resource::Resource, world::World,
+};
 use bevy_reflect::{Reflect, std_traits::ReflectDefault};
-use glam::camera::lh::proj::directx::perspective;
+use glam::camera::lh::proj::directx::{orthographic, perspective};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 
 use crate::mesh::PrimitiveMesh;
+
+/// Attribute of [`Color`] fields that can be transparent. The Inspector does not offer
+/// it for others, because it has no effect on them.
+#[derive(Clone, Copy, Debug, Reflect)]
+pub struct WithAlpha;
 
 /// An sRGB color, as shown in color pickers. Every channel is from 0 to 1.
 #[derive(Clone, Copy, Debug, PartialEq, Reflect)]
@@ -14,13 +21,44 @@ pub struct Color {
     pub r: f32,
     pub g: f32,
     pub b: f32,
+    /// 0 is invisible, 1 is opaque. Used only by sprites and the user interface.
+    pub a: f32,
 }
 
 impl Color {
     pub const WHITE: Self = Self::new(1.0, 1.0, 1.0);
 
     pub const fn new(r: f32, g: f32, b: f32) -> Self {
-        Self { r, g, b }
+        Self { r, g, b, a: 1.0 }
+    }
+
+    pub const fn with_alpha(self, a: f32) -> Self {
+        Self { a, ..self }
+    }
+
+    /// Multiplies every channel.
+    pub fn tinted(self, other: Self) -> Self {
+        Self {
+            r: self.r * other.r,
+            g: self.g * other.g,
+            b: self.b * other.b,
+            a: self.a * other.a,
+        }
+    }
+
+    /// This color for 0, `other` for 1, and those in between.
+    pub fn lerp(self, other: Self, part: f32) -> Self {
+        let mix = |a: f32, b: f32| a + (b - a) * part;
+        Self {
+            r: mix(self.r, other.r),
+            g: mix(self.g, other.g),
+            b: mix(self.b, other.b),
+            a: mix(self.a, other.a),
+        }
+    }
+
+    pub fn to_bytes(self) -> [u8; 4] {
+        [self.r, self.g, self.b, self.a].map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)
     }
 
     /// The color in the linear space used for lighting.
@@ -89,6 +127,22 @@ impl Transform {
         Mat4::from_scale_rotation_translation(self.scale, self.quaternion(), self.position)
     }
 
+    /// Combines the transforms of an entity and everything above it.
+    pub fn world_matrix(world: &World, entity: Entity) -> Mat4 {
+        ancestors(world, entity).fold(Mat4::IDENTITY, |matrix, transform| {
+            transform.matrix() * matrix
+        })
+    }
+
+    /// The product of the rotations, which uneven scales do not influence.
+    pub fn world_rotation(world: &World, entity: Entity) -> Quat {
+        ancestors(world, entity)
+            .fold(Quat::IDENTITY, |rotation, transform| {
+                transform.quaternion() * rotation
+            })
+            .normalize()
+    }
+
     /// The closest transform to a matrix. Shear, which rotated children of
     /// unevenly scaled parents can have, is lost.
     pub fn from_matrix(matrix: Mat4) -> Self {
@@ -101,6 +155,12 @@ impl Transform {
         transform.set_quaternion(rotation);
         transform
     }
+}
+
+/// The transforms from an entity up to its root.
+fn ancestors(world: &World, entity: Entity) -> impl Iterator<Item = &Transform> {
+    let parent = |entity: &Entity| world.get::<ChildOf>(*entity).map(ChildOf::parent);
+    std::iter::successors(Some(entity), parent).filter_map(|entity| world.get(entity))
 }
 
 fn round(value: f32, steps: f32) -> f32 {
@@ -120,7 +180,12 @@ pub struct MeshRenderer {
 #[derive(Component, Clone, Debug, PartialEq, Reflect)]
 #[reflect(Default)]
 pub struct Camera {
-    /// Vertical angle in degrees.
+    /// Without perspective, as 2D games need it.
+    pub orthographic: bool,
+    /// Half of the height of the view in units, if the camera is orthographic.
+    #[reflect(@0.001..=100_000.0_f32)]
+    pub orthographic_size: f32,
+    /// Vertical angle in degrees, if the camera is not orthographic.
     #[reflect(@1.0..=179.0_f32)]
     pub field_of_view: f32,
     #[reflect(@0.001..=1000.0_f32)]
@@ -135,6 +200,8 @@ pub struct Camera {
 impl Default for Camera {
     fn default() -> Self {
         Self {
+            orthographic: false,
+            orthographic_size: 5.0,
             field_of_view: 60.0,
             near_plane: 0.3,
             far_plane: 1000.0,
@@ -147,12 +214,15 @@ impl Default for Camera {
 impl Camera {
     pub fn projection(&self, aspect_ratio: f32) -> Mat4 {
         let near = self.near_plane.max(0.001);
-        perspective(
-            self.field_of_view.clamp(1.0, 179.0).to_radians(),
-            aspect_ratio.max(0.001),
-            near,
-            self.far_plane.max(near + 0.001),
-        )
+        let far = self.far_plane.max(near + 0.001);
+        let aspect_ratio = aspect_ratio.max(0.001);
+        if self.orthographic {
+            let height = self.orthographic_size.max(0.001);
+            let width = height * aspect_ratio;
+            return orthographic(-width, width, -height, height, near, far);
+        }
+        let angle = self.field_of_view.clamp(1.0, 179.0).to_radians();
+        perspective(angle, aspect_ratio, near, far)
     }
 }
 

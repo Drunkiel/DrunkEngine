@@ -9,9 +9,13 @@ use bevy_reflect::{
     NamedField, PartialReflect, Reflect, ReflectMut, ReflectRef, TypeInfo, Typed,
     enums::{DynamicEnum, DynamicVariant, EnumInfo, VariantInfo},
 };
-use glam::{Vec2, Vec3};
+use glam::{Quat, Vec2, Vec3};
 
-use crate::components::Color;
+use crate::{
+    ObjectId, ObjectReference, RequiredComponent,
+    assets::{FontReference, InputActionsReference, SpriteReference},
+    components::Color,
+};
 
 /// Types that can be passed to and from another language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +35,15 @@ pub enum ValueType {
     Vec2,
     Vec3,
     Color,
+    Quat,
+    /// The id of a game object as a `u64`, or 0.
+    Object,
+    /// The ids of the image and of the sprite in it, each as a `u64`.
+    Sprite,
+    /// The id of a font as a `u64`, or 0 for that of the engine.
+    Font,
+    /// The id of a file with input actions as a `u64`, or 0.
+    InputActions,
 }
 
 /// A value that can be passed to and from another language.
@@ -112,13 +125,80 @@ macro_rules! structs {
     )*};
 }
 
-structs! { Vec2 { x, y }, Vec3 { x, y, z }, Color { r, g, b } }
+impl InteropValue for Quat {
+    const TYPE: ValueType = ValueType::Quat;
+
+    fn write(&self, bytes: &mut Vec<u8>) {
+        self.to_array().iter().for_each(|value| value.write(bytes));
+    }
+
+    fn read(bytes: &mut &[u8]) -> Option<Self> {
+        let mut next = || f32::read(bytes);
+        Some(Self::from_xyzw(next()?, next()?, next()?, next()?))
+    }
+}
+
+impl InteropValue for ObjectReference {
+    const TYPE: ValueType = ValueType::Object;
+
+    fn write(&self, bytes: &mut Vec<u8>) {
+        self.get().map_or(0, ObjectId::raw).write(bytes);
+    }
+
+    fn read(bytes: &mut &[u8]) -> Option<Self> {
+        let id = u64::read(bytes)?;
+        Some(Self::new((id != 0).then_some(ObjectId(id))))
+    }
+}
+
+impl InteropValue for SpriteReference {
+    const TYPE: ValueType = ValueType::Sprite;
+
+    fn write(&self, bytes: &mut Vec<u8>) {
+        self.texture.write(bytes);
+        u64::from(self.sprite).write(bytes);
+    }
+
+    fn read(bytes: &mut &[u8]) -> Option<Self> {
+        Some(Self {
+            texture: u64::read(bytes)?,
+            sprite: u32::try_from(u64::read(bytes)?).ok()?,
+        })
+    }
+}
+
+impl InteropValue for FontReference {
+    const TYPE: ValueType = ValueType::Font;
+
+    fn write(&self, bytes: &mut Vec<u8>) {
+        self.0.write(bytes);
+    }
+
+    fn read(bytes: &mut &[u8]) -> Option<Self> {
+        u64::read(bytes).map(Self)
+    }
+}
+
+impl InteropValue for InputActionsReference {
+    const TYPE: ValueType = ValueType::InputActions;
+
+    fn write(&self, bytes: &mut Vec<u8>) {
+        self.0.write(bytes);
+    }
+
+    fn read(bytes: &mut &[u8]) -> Option<Self> {
+        u64::read(bytes).map(Self)
+    }
+}
+
+structs! { Vec2 { x, y }, Vec3 { x, y, z }, Color { r, g, b, a } }
 
 /// Calls a macro with every type that a field can have besides enums.
 macro_rules! for_each_type {
     ($macro:ident) => {
         $macro!(
-            bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 String Vec2 Vec3 Color
+            bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 String Vec2 Vec3 Color ObjectReference
+            SpriteReference FontReference InputActionsReference
         )
     };
 }
@@ -136,6 +216,8 @@ pub enum FieldType {
 pub struct ComponentField {
     pub name: &'static str,
     pub field_type: FieldType,
+    /// For objects, the id of the component that they must have.
+    pub requires: Option<&'static str>,
     /// Its position in the struct.
     index: usize,
 }
@@ -151,6 +233,7 @@ pub(crate) fn fields_of<T: Typed>() -> Vec<ComponentField> {
             Some(ComponentField {
                 name: field.name(),
                 field_type: field_type(field)?,
+                requires: field.get_attribute::<RequiredComponent>().map(|r| r.0),
                 index,
             })
         })
@@ -250,6 +333,20 @@ impl ComponentFunction {
         }
     }
 
+    pub(crate) fn in_world<F, M>(name: &'static str, parameters: F::Names, function: F) -> Self
+    where
+        F: WorldFunction<M>,
+    {
+        Self {
+            name,
+            parameters: F::parameters(parameters),
+            returns: F::RETURNS,
+            call: Box::new(move |world, entity, arguments, result| {
+                function.call(world, entity, arguments, result)
+            }),
+        }
+    }
+
     /// Appends the returned value to `result`. `None` if the component does not
     /// exist or the arguments are wrong.
     pub(crate) fn call(
@@ -296,6 +393,24 @@ pub trait ComponentMethod<T, Marker>: Send + Sync + 'static {
     fn call(&self, component: &mut T, arguments: &[u8], result: &mut Vec<u8>) -> Option<()>;
 }
 
+/// A function with the parameters `&mut World`, `Entity` and up to four more, for
+/// components whose state is elsewhere in the world.
+pub trait WorldFunction<Marker>: Send + Sync + 'static {
+    /// The names of the parameters after the entity.
+    type Names;
+    const RETURNS: Option<ValueType>;
+
+    fn parameters(names: Self::Names) -> Vec<(&'static str, ValueType)>;
+
+    fn call(
+        &self,
+        world: &mut World,
+        entity: Entity,
+        arguments: &[u8],
+        result: &mut Vec<u8>,
+    ) -> Option<()>;
+}
+
 /// Marks methods with `&self`.
 pub struct Shared;
 /// Marks methods with `&mut self`.
@@ -332,6 +447,46 @@ macro_rules! methods {
         }
     };
 }
+
+macro_rules! world_functions {
+    ($count:literal: $($argument:ident),*) => {
+        impl<F, R, $($argument),*> WorldFunction<(R, $($argument),*)> for F
+        where
+            F: Fn(&mut World, Entity, $($argument),*) -> R + Send + Sync + 'static,
+            R: InteropReturn,
+            $($argument: InteropValue),*
+        {
+            type Names = [&'static str; $count];
+            const RETURNS: Option<ValueType> = R::RETURN_TYPE;
+
+            fn parameters(names: Self::Names) -> Vec<(&'static str, ValueType)> {
+                let types: [ValueType; $count] = [$($argument::TYPE),*];
+                names.into_iter().zip(types).collect()
+            }
+
+            #[allow(non_snake_case, reason = "the names are also those of the types")]
+            #[allow(unused_mut, unused_variables, reason = "not used without parameters")]
+            fn call(
+                &self,
+                world: &mut World,
+                entity: Entity,
+                arguments: &[u8],
+                result: &mut Vec<u8>,
+            ) -> Option<()> {
+                let mut arguments = arguments;
+                $(let $argument = $argument::read(&mut arguments)?;)*
+                self(world, entity, $($argument),*).write_result(result);
+                Some(())
+            }
+        }
+    };
+}
+
+world_functions!(0:);
+world_functions!(1: A);
+world_functions!(2: A, B);
+world_functions!(3: A, B, C);
+world_functions!(4: A, B, C, D);
 
 methods!(0:);
 methods!(1: A 0);

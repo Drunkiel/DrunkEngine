@@ -8,7 +8,8 @@
   changes readable in version control, and the settings of a missing plugin stay
   untouched.
 - Files that the user works with are in `Assets`. The Project window deletes them by
-  moving them to the trash of the system.
+  moving them to the trash of the system. Import settings are in `.meta` files next to
+  them, see [0012](0012-assets-and-sprites.md).
 - `engine_project` has no UI code, so that the game runtime can read the same
   settings later.
 - A section is a type that implements `SettingsSection`. A page for it is
@@ -23,10 +24,9 @@
 
 ## Sections without an effect
 
-Player, Graphics, Physics, Audio, and Tags and Layers exist before
-the systems that will use them. Their pages say so. When a system starts to read
-its section, remove `not_used_yet` from the page. The fields may still change
-until then.
+Player, Audio and the anti-aliasing in Graphics exist before the systems that will
+use them. Their pages say so. When a system starts to read its section, remove
+`not_used_yet` from the page. The fields may still change until then.
 
 Layers are referred to by number, so only the last one can be removed.
 

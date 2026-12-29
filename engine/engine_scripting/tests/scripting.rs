@@ -9,17 +9,31 @@ use std::{
     time::{Duration, Instant},
 };
 
+use engine_input::{ActionAsset, ActionKind, ActionMap, InputFrame, KeySet, key_number};
+use engine_physics::{Messages, Physics, PhysicsConfig, register_functions};
 use engine_project::sections::{InputSettings, TimeSettings};
 use engine_scene::{
-    ComponentRegistry, ObjectId, Scene,
+    ComponentRegistry, ObjectId, ObjectReference, Scene,
+    assets::{Assets, SpriteReference},
     bevy_ecs::component::Component,
     bevy_reflect::{Reflect, std_traits::ReflectDefault},
     components::{Time, Transform},
+    engine_assets::{AssetLibrary, BuiltinSprite},
+    glam::{Vec2, vec2, vec3},
+    input::{PLAYER_INPUT, PlayerInput},
+    mesh::PrimitiveMesh,
     object_reference,
-    templates::default_scene,
+    physics::{BoxCollider, HingeJoint, RIGIDBODY},
+    render::game_camera,
+    templates::{ObjectTemplate, UiTemplate, default_scene},
+    ui::{
+        Button, EventArgument, EventCall, RectTransform,
+        events::{self, PointerButton, UiInput, UiState},
+    },
 };
 use engine_scripting::{
-    FieldKind, Frame, InputFrame, KeySet, ScriptStatus, Scripting, key_number, script_template,
+    Application, FieldKind, Frame, MethodParameter, ScriptStatus, Scripting, read_input_actions,
+    script_template,
 };
 use serde_json::{Value, json};
 
@@ -92,10 +106,13 @@ fn wait_for_compiler(scripting: &mut Scripting) -> ScriptStatus {
     scripting.status()
 }
 
+const SCREEN: Vec2 = vec2(640.0, 480.0);
+
 struct Game {
     scripting: Scripting,
     scene: Scene,
     time: f64,
+    ui: UiInput,
 }
 
 impl Game {
@@ -108,8 +125,60 @@ impl Game {
             fixed_delta: TimeSettings::default().fixed_timestep,
         };
         let axes = InputSettings::default().axes;
-        self.scripting.update(&mut self.scene, &frame, 5, &axes);
-        self.scripting.late_update(&mut self.scene);
+        let (scripting, scene) = (&mut self.scripting, &mut self.scene);
+        scripting.input.update(0.1);
+        self.ui.time = self.time;
+        self.ui.delta = 0.1;
+        let camera = game_camera(scene, SCREEN).map(|(_, from)| from);
+        let messages = events::update(scene, &self.ui, camera, SCREEN);
+        self.ui.buttons = Default::default();
+        scripting.begin_frame(scene, &frame, &axes, &messages);
+        for _ in 0..5 {
+            scripting.fixed_update(scene);
+            let messages = Physics::step(scene.world_mut(), true);
+            scripting.send_collisions(scene, &messages);
+        }
+        scripting.update(scene);
+        scripting.late_update(scene);
+    }
+
+    fn start(&mut self) {
+        self.time = 0.0;
+        let config = PhysicsConfig::default();
+        let delta = TimeSettings::default().fixed_timestep as f32;
+        let listeners = self.scripting.listeners();
+        Physics::start(self.scene.world_mut(), config, delta, listeners);
+        UiState::start(self.scene.world_mut());
+        let assets = self.scene.world().resource::<Assets>();
+        self.scripting.input.start(read_input_actions(assets));
+        self.scripting.start(1.0);
+    }
+
+    /// One frame with these keys held.
+    fn hold(&mut self, keys: &[&str]) {
+        let mut held = KeySet::default();
+        for key in keys {
+            held.insert(key_number(key).unwrap());
+        }
+        self.scripting.input.add(InputFrame {
+            held,
+            ..Default::default()
+        });
+        self.frame();
+    }
+
+    /// Returns what the script has logged since the last call.
+    fn take_log(&mut self, id: ObjectId) -> String {
+        let log = self.value(id, "InputProbe", "log");
+        let (scripting, scene) = (&mut self.scripting, &mut self.scene);
+        scripting.set_value(scene, id, "InputProbe", "log", Some(json!("")));
+        log.as_str().unwrap().to_owned()
+    }
+
+    fn step(&mut self, id: ObjectId, step: i32) {
+        let (scripting, scene) = (&mut self.scripting, &mut self.scene);
+        scripting.set_value(scene, id, "InputProbe", "step", Some(json!(step)));
+        self.frame();
     }
 
     fn value(&mut self, id: ObjectId, class: &str, field: &str) -> Value {
@@ -127,6 +196,7 @@ fn scripts_run_and_can_be_changed() {
     log::set_max_level(log::LevelFilter::Info);
     let project = Project::new();
     let mut registry = ComponentRegistry::with_engine_components();
+    register_functions(&mut registry);
     registry
         .register::<Door>("tests.door", "Door")
         .unwrap()
@@ -153,11 +223,36 @@ fn scripts_run_and_can_be_changed() {
 
     project.write("Main.cs", include_str!("scripts/Main.cs"));
     project.write("Helper.cs", include_str!("scripts/Helper.cs"));
+    project.write("PhysicsProbe.cs", include_str!("scripts/PhysicsProbe.cs"));
+    project.write("UiProbe.cs", include_str!("scripts/UiProbe.cs"));
+    project.write("InputProbe.cs", include_str!("scripts/InputProbe.cs"));
     project.write("2 New-Script.cs", &script_template("2 New-Script"));
+    fs::write(
+        project.0.join("Assets/Controls.inputactions"),
+        input_actions(),
+    )
+    .unwrap();
+    let assets = Assets::new(AssetLibrary::open(project.0.join("Assets")));
+    scripting.set_input_actions(read_input_actions(&assets));
+    // Not the settings of a real game.
+    scripting.set_application(&Application {
+        company: "Engine Tests".to_owned(),
+        product: format!("Scripting {}", process::id()),
+    });
     assert_eq!(wait_for_compiler(&mut scripting), ScriptStatus::Ready);
 
     let names: Vec<_> = scripting.classes().iter().map(|c| &c.name).collect();
-    assert_eq!(names, ["Probe", "Tests.Helper", "_2NewScript"]);
+    assert_eq!(
+        names,
+        [
+            "InputProbe",
+            "PhysicsProbe",
+            "Probe",
+            "Tests.Helper",
+            "UiProbe",
+            "_2NewScript"
+        ]
+    );
     let class = scripting.class("Probe").unwrap();
     let fields: Vec<_> = class.fields.iter().map(|f| f.name.as_str()).collect();
     let expected = [
@@ -191,16 +286,22 @@ fn scripts_run_and_can_be_changed() {
     let number = Some(json!(42));
     scripting.set_value(&mut scene, target, "Tests.Helper", "number", number);
 
+    let physics_probe = add_physics_probe(&mut scene, &mut scripting);
+
+    let ui_probe = add_ui_probe(&mut scene, &mut scripting, &project);
+
+    let input_probe = add_input_probe(&mut scene, &mut scripting);
+
     let before = scene.snapshot();
     let mut game = Game {
         scripting,
         scene,
         time: 0.0,
+        ui: UiInput::default(),
     };
     // Twice, because static fields have to start again.
     for _ in 0..2 {
-        game.time = 0.0;
-        game.scripting.start(1.0);
+        game.start();
         assert!(game.scripting.is_running());
         for _ in 0..12 {
             game.frame();
@@ -220,6 +321,15 @@ fn scripts_run_and_can_be_changed() {
         game.frame();
         assert_eq!(game.value(probe, "Probe", "results"), json!("done"));
         assert_eq!(game.value(probe, "Probe", "speed"), json!(7.5));
+
+        for _ in 0..18 {
+            game.frame();
+        }
+        let results = game.value(physics_probe, "PhysicsProbe", "results");
+        assert_eq!(results, json!("enter;trigger Ball;jump;exit;enter;"));
+        assert_eq!(game.value(ui_probe, "UiProbe", "results"), json!("done"));
+        let stays = game.value(physics_probe, "PhysicsProbe", "stays");
+        assert!((30..100).contains(&stays.as_i64().unwrap()), "{stays}");
 
         // The Inspector changes the running game.
         let Game {
@@ -244,6 +354,11 @@ fn scripts_run_and_can_be_changed() {
         assert!(!game.scripting.is_running());
         game.scene.restore(&before);
     }
+    game.start();
+    game.frame();
+    test_input(&mut game, input_probe);
+    game.scripting.stop(&mut game.scene);
+    game.scene.restore(&before);
 
     // Changes made while the game runs are compiled after it stops.
     let Game {
@@ -269,8 +384,9 @@ fn scripts_run_and_can_be_changed() {
         scripting,
         scene,
         time: 0.0,
+        ui: UiInput::default(),
     };
-    game.scripting.start(1.0);
+    game.start();
     let started = Instant::now();
     for _ in 0..100 {
         game.frame();
@@ -279,6 +395,232 @@ fn scripts_run_and_can_be_changed() {
     let position = game.scene.component::<Transform>(target).unwrap().position;
     assert!((position.y - 30.0).abs() < 1e-3, "{position}");
     game.scripting.stop(&mut game.scene);
+}
+
+/// Two meters above the ground, with a trigger that a ball falls through.
+fn add_physics_probe(scene: &mut Scene, scripting: &mut Scripting) -> ObjectId {
+    let mut create = |mesh, position, layer| {
+        let id = ObjectTemplate::Mesh(mesh).create(scene, None);
+        scene.edit_component(id, |t: &mut Transform| t.position = position);
+        scene.set_layer(id, layer);
+        id
+    };
+    let ground = create(PrimitiveMesh::Plane, vec3(200.0, 0.0, 0.0), 3);
+    let probe = create(PrimitiveMesh::Cube, vec3(200.0, 2.0, 0.0), 0);
+    let ball = create(PrimitiveMesh::Sphere, vec3(202.0, 9.0, 0.0), 6);
+    scene.set_name(ball, "Ball");
+    scene.add_component(ball, RIGIDBODY);
+    scene.add_component(probe, RIGIDBODY);
+    let zone = scene.create("Zone", Some(probe));
+    scene.edit_component(zone, |t: &mut Transform| t.position.y = 2.0);
+    scene.add_component(zone, "engine.box_collider");
+    scene.edit_component(zone, |collider: &mut BoxCollider| {
+        collider.is_trigger = true;
+        collider.size.x = 6.0;
+    });
+    let door = scene.create("Door", None);
+    scene.edit_component(door, |t: &mut Transform| t.position.x = 100.0);
+    scene.add_component(door, "engine.hinge_joint");
+    scene.edit_component(door, |joint: &mut HingeJoint| {
+        joint.connected_body = ObjectReference::new(Some(probe));
+    });
+
+    let class = scripting.class("PhysicsProbe").unwrap().clone();
+    assert_eq!(class.messages(), Messages::from_bits(0b1111));
+    assert_eq!(class.fields[3].kind, FieldKind::LayerMask);
+    assert!(class.fields[1].accepts(scene, ground) && !class.fields[1].accepts(scene, door));
+    assert!(class.fields[2].accepts(scene, door) && !class.fields[2].accepts(scene, ground));
+    scripting.set_layers(&["Default", "UI", "", "Ground"].map(str::to_owned));
+    scene.add_script(probe, "PhysicsProbe");
+    for (field, value) in [
+        ("body", object_reference(probe)),
+        ("ground", object_reference(ground)),
+        ("joint", object_reference(door)),
+        ("mask", json!(1 << 3)),
+    ] {
+        scripting.set_value(scene, probe, "PhysicsProbe", field, Some(value));
+    }
+    probe
+}
+
+fn add_ui_probe(scene: &mut Scene, scripting: &mut Scripting, project: &Project) -> ObjectId {
+    let folder = project.0.join("Assets");
+    fs::create_dir_all(folder.join("Enemies")).unwrap();
+    let slime = image::RgbaImage::new(8, 8);
+    slime.save(folder.join("Enemies/Slime.png")).unwrap();
+    let assets = Assets::new(AssetLibrary::open(folder));
+    scene.world_mut().insert_resource(assets);
+
+    let image = ObjectTemplate::Ui(UiTemplate::Image).create(scene, None);
+    let class = scripting.class("UiProbe").unwrap();
+    let kinds: Vec<_> = class.fields.iter().map(|field| field.kind).collect();
+    assert_eq!(
+        kinds[..3],
+        [FieldKind::Sprite, FieldKind::Font, FieldKind::Color]
+    );
+    assert_eq!(class.fields[2].default["a"], json!(0.25));
+    let probe = scene.create("UI", None);
+    scene.add_script(probe, "UiProbe");
+    let circle = SpriteReference::from(BuiltinSprite::Circle);
+    for (field, value) in [
+        (
+            "icon",
+            json!({ "texture": circle.texture, "sprite": circle.sprite }),
+        ),
+        ("tint", json!({ "r": 0, "g": 0, "b": 1, "a": 0.5 })),
+        ("image", object_reference(image)),
+    ] {
+        scripting.set_value(scene, probe, "UiProbe", field, Some(value));
+    }
+    probe
+}
+
+/// The template with some more actions.
+fn input_actions() -> String {
+    let mut asset = ActionAsset::template("Controls");
+    let player = &mut asset.maps[0];
+    player.add_action("Charge", ActionKind::Button, "Button");
+    player.actions.last_mut().unwrap().interactions = "Hold(duration=0.25)".to_owned();
+    player.add_binding("Charge", "<Keyboard>/c", "Keyboard&Mouse");
+    let mut car = ActionMap::new("Car");
+    car.add_action("Drive", ActionKind::Button, "Button");
+    car.add_binding("Drive", "<Keyboard>/w", "Keyboard&Mouse");
+    asset.maps.push(car);
+    asset.to_text()
+}
+
+/// An object with a script that is also an element of a canvas, above a button and a slider.
+fn add_input_probe(scene: &mut Scene, scripting: &mut Scripting) -> ObjectId {
+    let class = scripting.class("InputProbe").unwrap();
+    let kinds: Vec<_> = class.fields.iter().map(|field| field.kind).collect();
+    assert_eq!(
+        kinds[..2],
+        [FieldKind::InputAction, FieldKind::InputActions]
+    );
+    let methods: Vec<_> = class
+        .methods
+        .iter()
+        .map(|m| (m.name.as_str(), m.parameter))
+        .collect();
+    assert!(methods.contains(&("Play", MethodParameter::None)));
+    assert!(methods.contains(&("Volume", MethodParameter::Number)));
+    assert!(
+        !methods
+            .iter()
+            .any(|(name, _)| *name == "NotOffered" || *name == "OnMove")
+    );
+
+    let assets = scene.world().resource::<Assets>();
+    let asset = read_input_actions(assets).remove(0);
+    let jump = asset.2.maps[0].action("Jump").unwrap().id.clone();
+
+    let create = |scene: &mut Scene, template, parent, x| {
+        let id = ObjectTemplate::Ui(template).create(scene, parent);
+        scene.edit_component(id, |rect: &mut RectTransform| rect.anchored_position.x = x);
+        id
+    };
+    let probe = create(scene, UiTemplate::Image, None, 200.0);
+    scene.set_name(probe, "Input");
+    let button = create(scene, UiTemplate::Button, Some(probe), -400.0);
+    let slider = create(scene, UiTemplate::Slider, Some(probe), -200.0);
+    scene.add_component(probe, PLAYER_INPUT);
+    scene.edit_component(probe, |player: &mut PlayerInput| player.actions.0 = asset.0);
+    let call = |method: &str, argument| EventCall {
+        target: ObjectReference::new(Some(probe)),
+        class: "InputProbe".to_owned(),
+        method: method.to_owned(),
+        argument,
+    };
+    scene.edit_component(button, |button: &mut Button| {
+        button.on_click.0 = vec![
+            call("Play", EventArgument::None),
+            call("Volume", EventArgument::Number(0.5)),
+            call("Mode", EventArgument::Text("hard".to_owned())),
+            EventCall {
+                target: ObjectReference::new(Some(slider)),
+                class: EventCall::GAME_OBJECT.to_owned(),
+                method: "SetActive".to_owned(),
+                argument: EventArgument::Bool(false),
+            },
+        ];
+    });
+    scene.add_script(probe, "InputProbe");
+    for (field, value) in [
+        ("jump", json!({ "input_actions": asset.0, "action": jump })),
+        ("asset", json!({ "input_actions": asset.0 })),
+        ("button", object_reference(button)),
+        ("slider", object_reference(slider)),
+    ] {
+        scripting.set_value(scene, probe, "InputProbe", field, Some(value));
+    }
+    probe
+}
+
+fn test_input(game: &mut Game, probe: ObjectId) {
+    assert_eq!(game.value(probe, "InputProbe", "results"), json!(""));
+    assert_eq!(game.take_log(probe), "");
+    game.hold(&["Space"]);
+    assert_eq!(game.take_log(probe), "started,jump 1,message,");
+    game.hold(&["W"]);
+    assert_eq!(game.take_log(probe), "move (0.00, 1.00),canceled,");
+    game.hold(&["C"]);
+    game.hold(&["C"]);
+    game.hold(&["C"]);
+    assert_eq!(game.take_log(probe), "move (0.00, 0.00),");
+    game.hold(&["C"]);
+    assert_eq!(game.take_log(probe), "charged,");
+    game.hold(&[]);
+
+    // The pointer, from the button to the image of the script itself.
+    let point = |game: &mut Game, x: f32| {
+        game.ui.pointer = Some(SCREEN / 2.0 + vec2(x, 0.0));
+        game.frame();
+    };
+    let click = |game: &mut Game| {
+        for (pressed, released) in [(true, false), (false, true)] {
+            game.ui.buttons[0] = PointerButton { pressed, released };
+            game.frame();
+        }
+    };
+    point(game, 0.0);
+    assert_eq!(game.take_log(probe), "enter,");
+    click(game);
+    // As in Unity, a slider does not handle clicks, so the script above it gets them.
+    assert_eq!(game.take_log(probe), "slider 0.5,clicked Left 1,");
+    point(game, -200.0);
+    click(game);
+    // The button hides the click from the script above it, and the slider afterwards.
+    let expected = "play,volume 0.5,mode hard,click,";
+    assert_eq!(game.take_log(probe), expected);
+    point(game, 200.0);
+    click(game);
+    click(game);
+    // 0.2 seconds from one to the next, so the second one makes it a double click.
+    assert_eq!(game.take_log(probe), "clicked Left 1,clicked Left 2,");
+    game.ui.buttons[0].pressed = true;
+    game.frame();
+    point(game, 220.0);
+    game.ui.buttons[0].released = true;
+    game.frame();
+    assert_eq!(game.take_log(probe), "drag Input,drop,");
+
+    // Another key for an action.
+    game.step(probe, 1);
+    game.hold(&["K"]);
+    assert_eq!(game.take_log(probe), "chosen,");
+    game.hold(&[]);
+    game.hold(&["Space"]);
+    assert_eq!(game.take_log(probe), "");
+    game.hold(&["K"]);
+    assert_eq!(game.take_log(probe), "started,jump 1,message,");
+    game.hold(&[]);
+    game.step(probe, 2);
+    game.step(probe, 3);
+    game.take_log(probe);
+    game.hold(&["W", "K"]);
+    assert_eq!(game.take_log(probe), "drive,");
+    game.step(probe, 4);
+    assert_eq!(game.value(probe, "InputProbe", "results"), json!(""));
 }
 
 /// The engine writes the C# project only if it was built with the SDK.

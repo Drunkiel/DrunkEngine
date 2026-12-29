@@ -6,11 +6,14 @@ use egui::{
 };
 use engine_editor::{
     EditorContext, EditorWindow, SceneEditor,
-    engine_scene::{ObjectId, templates::ObjectTemplate},
+    engine_scene::{ObjectId, Scene, templates::ObjectTemplate},
     object_menu, theme,
 };
 
-use crate::renaming::{Renaming, RenamingResult};
+use crate::{
+    renaming::{Renaming, RenamingResult},
+    shortcuts::object_shortcuts,
+};
 
 const ROW_HEIGHT: f32 = 18.0;
 const INDENT: f32 = 14.0;
@@ -22,13 +25,25 @@ pub struct Hierarchy {
     renaming: Option<Renaming<ObjectId>>,
 }
 
+struct Row {
+    id: ObjectId,
+    depth: usize,
+    has_children: bool,
+}
+
 /// Changes are made after drawing, because drawing needs the scene as it is.
 enum Action {
     Select(Option<ObjectId>),
+    Toggle(ObjectId),
+    /// Everything between the object that was selected last and this one.
+    SelectRange(ObjectId),
     StartRenaming(ObjectId),
     Create(ObjectTemplate, Option<ObjectId>),
-    Duplicate(ObjectId),
-    Delete(ObjectId),
+    Copy,
+    Paste,
+    /// Concern all selected objects.
+    Duplicate,
+    Delete,
     Move {
         object: ObjectId,
         parent: Option<ObjectId>,
@@ -49,44 +64,71 @@ impl EditorWindow for Hierarchy {
         let is_focused = ctx.is_focused();
         let scene = ctx.scene_mut();
         if is_focused && !ui.ctx().text_edit_focused() {
-            self.read_keys(ui, scene, &mut actions);
+            object_shortcuts(ui, scene);
+            if let Some(selection) = scene.selection()
+                && ui.input(|input| input.key_pressed(Key::F2))
+            {
+                actions.push(Action::StartRenaming(selection));
+            }
         }
 
         ui.label(RichText::new(scene.name()).strong());
+        let mut rows = Vec::new();
+        scene
+            .scene()
+            .visit_hierarchy(|object, depth, has_children| {
+                rows.push(Row {
+                    id: object.id(),
+                    depth,
+                    has_children,
+                });
+                !self.collapsed.contains(&object.id())
+            });
         ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for object in scene.scene().siblings(None) {
-                    self.object_row(ui, scene, object, 0, &mut actions);
+            .show_viewport(ui, |ui, visible| {
+                let height = rows.len() as f32 * ROW_HEIGHT;
+                let all = (height + ROW_HEIGHT * 2.0).max(visible.height());
+                let (area, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), all), Sense::hover());
+                // Only the rows that can be seen, because there may be thousands.
+                let first = (visible.top() / ROW_HEIGHT).max(0.0) as usize;
+                let last = (visible.bottom() / ROW_HEIGHT).ceil().max(0.0) as usize;
+                let row_rect = |index: usize| {
+                    let top = area.top() + index as f32 * ROW_HEIGHT;
+                    Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), ROW_HEIGHT))
+                };
+                for (index, row) in rows.iter().enumerate().take(last).skip(first) {
+                    self.object_row(ui, scene, row, row_rect(index), &mut actions);
                 }
-                empty_area(ui, &mut actions);
+                let empty = area.with_min_y(area.top() + height);
+                empty_area(ui, empty, &mut actions);
             });
 
         for action in actions {
-            self.apply(action, scene);
+            self.apply(ui, action, scene, &rows);
         }
     }
 }
 
 impl Hierarchy {
-    fn read_keys(&mut self, ui: &Ui, scene: &SceneEditor, actions: &mut Vec<Action>) {
-        let Some(selection) = scene.selection() else {
-            return;
-        };
-        ui.input(|input| {
-            if input.key_pressed(Key::Delete) {
-                actions.push(Action::Delete(selection));
-            }
-            if input.key_pressed(Key::F2) {
-                actions.push(Action::StartRenaming(selection));
-            }
-        });
-    }
-
-    fn apply(&mut self, action: Action, scene: &mut SceneEditor) {
+    fn apply(&mut self, ui: &Ui, action: Action, scene: &mut SceneEditor, rows: &[Row]) {
         match action {
             Action::Select(object) => scene.select(object),
+            Action::Toggle(object) => scene.toggle_selection(object),
+            Action::SelectRange(object) => {
+                let position = |id| rows.iter().position(|row| row.id == id);
+                let first = scene.selection().and_then(position);
+                if let (Some(first), Some(last)) = (first, position(object)) {
+                    let range = &rows[first.min(last)..=first.max(last)];
+                    let anchor = rows[first].id;
+                    // The start stays the last one, so that the next range has the same.
+                    let others = range.iter().map(|row| row.id).filter(|id| *id != anchor);
+                    scene.select_all(others.chain([anchor]).collect());
+                } else {
+                    scene.select(Some(object));
+                }
+            }
             Action::StartRenaming(id) => {
                 if let Some(object) = scene.scene().object(id) {
                     self.renaming = Some(Renaming::new(id, object.name.clone()));
@@ -98,20 +140,25 @@ impl Hierarchy {
                     self.collapsed.remove(&parent);
                 }
             }
-            Action::Duplicate(object) => {
-                scene.select(Some(object));
-                scene.duplicate_selection();
+            Action::Copy => {
+                let names = scene.copy_selection();
+                ui.ctx().copy_text(names.join("\n"));
             }
-            Action::Delete(object) => {
-                scene.select(Some(object));
-                scene.delete_selection();
-            }
+            Action::Paste => scene.paste(),
+            Action::Duplicate => scene.duplicate_selection(),
+            Action::Delete => scene.delete_selection(),
             Action::Move {
                 object,
                 parent,
                 index,
             } => {
-                scene.scene_mut().move_to(object, parent, index);
+                // Dragging a selected object takes the others along.
+                let objects = if scene.is_selected(object) {
+                    scene.selected_roots()
+                } else {
+                    vec![object]
+                };
+                move_objects(scene.scene_mut(), &objects, parent, index);
                 if let Some(parent) = parent {
                     self.collapsed.remove(&parent);
                 }
@@ -123,32 +170,30 @@ impl Hierarchy {
         &mut self,
         ui: &mut Ui,
         scene: &mut SceneEditor,
-        id: ObjectId,
-        depth: usize,
+        row: &Row,
+        rect: Rect,
         actions: &mut Vec<Action>,
     ) {
-        let children = scene.scene().siblings(Some(id));
+        let id = row.id;
         let Some(object) = scene.scene().object(id) else {
             return;
         };
         let (name, active) = (object.name.clone(), object.active);
 
-        let size = vec2(ui.available_width(), ROW_HEIGHT);
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let response = ui.interact(
             rect,
             Id::new(("hierarchy_row", id)),
             Sense::click_and_drag(),
         );
-        let is_selected = scene.selection() == Some(id);
+        let is_selected = scene.is_selected(id);
         if is_selected {
             ui.painter().rect_filled(rect, 0.0, theme::HIGHLIGHT);
         } else if response.hovered() {
             ui.painter().rect_filled(rect, 0.0, theme::ROW_ALTERNATE);
         }
 
-        let left = rect.left() + depth as f32 * INDENT;
-        if !children.is_empty() {
+        let left = rect.left() + row.depth as f32 * INDENT;
+        if row.has_children {
             let arrow = Rect::from_min_size(pos2(left, rect.top()), vec2(INDENT, ROW_HEIGHT));
             self.arrow(ui, arrow, id);
         }
@@ -172,20 +217,25 @@ impl Hierarchy {
             text_ui.add(label);
         }
 
-        if response.clicked() || response.secondary_clicked() {
+        if response.clicked() {
+            let modifiers = ui.input(|i| i.modifiers);
+            actions.push(if modifiers.shift {
+                Action::SelectRange(id)
+            } else if modifiers.command {
+                Action::Toggle(id)
+            } else {
+                Action::Select(Some(id))
+            });
+        }
+        // The menu is for all selected objects.
+        if response.secondary_clicked() && !is_selected {
             actions.push(Action::Select(Some(id)));
         }
         if response.double_clicked() {
             actions.push(Action::StartRenaming(id));
         }
-        response.context_menu(|ui| object_context_menu(ui, id, actions));
+        response.context_menu(|ui| object_context_menu(ui, id, scene.can_paste(), actions));
         self.drag_and_drop(ui, scene, id, &name, &response, actions);
-
-        if !self.collapsed.contains(&id) {
-            for child in children {
-                self.object_row(ui, scene, child, depth + 1, actions);
-            }
-        }
     }
 
     fn arrow(&mut self, ui: &Ui, rect: Rect, id: ObjectId) {
@@ -231,6 +281,12 @@ impl Hierarchy {
         actions: &mut Vec<Action>,
     ) {
         response.dnd_set_drag_payload(id);
+        let count = scene.selected().len();
+        let title = if scene.is_selected(id) && count > 1 {
+            format!("{count} objects")
+        } else {
+            name.to_owned()
+        };
         if response.dragged()
             && let Some(pointer) = ui.ctx().pointer_interact_pos()
         {
@@ -240,7 +296,7 @@ impl Hierarchy {
             painter.text(
                 pointer + vec2(12.0, 0.0),
                 egui::Align2::LEFT_CENTER,
-                name,
+                title,
                 egui::FontId::proportional(12.0),
                 theme::TEXT_STRONG,
             );
@@ -289,14 +345,25 @@ impl Hierarchy {
     }
 }
 
+/// Moves objects to one place in the hierarchy, in their order.
+fn move_objects(
+    scene: &mut Scene,
+    objects: &[ObjectId],
+    parent: Option<ObjectId>,
+    mut index: Option<usize>,
+) {
+    for object in objects {
+        if scene.move_to(*object, parent, index) && index.is_some() {
+            let siblings = scene.siblings(parent);
+            index = siblings.iter().position(|id| id == object).map(|i| i + 1);
+        }
+    }
+}
+
 /// The space below the objects: deselects, creates roots, and is where objects
 /// can be dropped to remove them from their parent.
-fn empty_area(ui: &mut Ui, actions: &mut Vec<Action>) {
-    let size = vec2(
-        ui.available_width(),
-        ui.available_height().max(ROW_HEIGHT * 2.0),
-    );
-    let (_, response) = ui.allocate_exact_size(size, Sense::click());
+fn empty_area(ui: &Ui, rect: Rect, actions: &mut Vec<Action>) {
+    let response = ui.interact(rect, ui.id().with("empty"), Sense::click());
     if response.clicked() {
         actions.push(Action::Select(None));
     }
@@ -314,20 +381,48 @@ fn empty_area(ui: &mut Ui, actions: &mut Vec<Action>) {
     });
 }
 
-fn object_context_menu(ui: &mut Ui, id: ObjectId, actions: &mut Vec<Action>) {
+fn object_context_menu(ui: &mut Ui, id: ObjectId, can_paste: bool, actions: &mut Vec<Action>) {
     theme::style_menu(ui);
-    for (title, action) in [
-        ("Rename", Action::StartRenaming(id)),
-        ("Duplicate", Action::Duplicate(id)),
-        ("Delete", Action::Delete(id)),
+    for (title, enabled, action) in [
+        ("Rename", true, Action::StartRenaming(id)),
+        ("Copy", true, Action::Copy),
+        ("Paste", can_paste, Action::Paste),
+        ("Duplicate", true, Action::Duplicate),
+        ("Delete", true, Action::Delete),
     ] {
-        if theme::menu_item(ui, title, false).clicked() {
-            actions.push(action);
-            ui.close();
-        }
+        ui.add_enabled_ui(enabled, |ui| {
+            if theme::menu_item(ui, title, false).clicked() {
+                actions.push(action);
+                ui.close();
+            }
+        });
     }
     ui.separator();
     if let Some(template) = object_menu(ui) {
         actions.push(Action::Create(template, Some(id)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use engine_editor::engine_scene::ComponentRegistry;
+
+    use super::*;
+
+    #[test]
+    fn moved_objects_keep_their_order() {
+        let mut scene = Scene::new(Arc::new(ComponentRegistry::with_engine_components()));
+        let [a, b, c, d, e] = ["a", "b", "c", "d", "e"].map(|name| scene.create(name, None));
+        // From both sides of the target.
+        move_objects(&mut scene, &[a, b, e], None, Some(3));
+        assert_eq!(scene.siblings(None), [c, a, b, e, d]);
+        move_objects(&mut scene, &[a, d], Some(c), None);
+        assert_eq!(scene.siblings(Some(c)), [a, d]);
+        // Nothing can be moved below itself.
+        move_objects(&mut scene, &[c, b], Some(a), Some(0));
+        assert_eq!(scene.siblings(Some(a)), [b]);
+        assert_eq!(scene.siblings(None), [c, e]);
     }
 }

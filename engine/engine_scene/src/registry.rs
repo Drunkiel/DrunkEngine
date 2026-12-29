@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, marker::PhantomData};
+use std::{any::TypeId, collections::BTreeMap, marker::PhantomData};
 
 use bevy_ecs::{
     change_detection::DetectChangesMut,
@@ -15,7 +15,19 @@ use serde_json::Value;
 
 use crate::{
     components::{Camera, DirectionalLight, MeshRenderer, Transform},
-    interop::{ComponentField, ComponentFunction, ComponentMethod, fields_of},
+    input::{EVENT_SYSTEM, EventSystem, PLAYER_INPUT, PlayerInput},
+    interop::{ComponentField, ComponentFunction, ComponentMethod, WorldFunction, fields_of},
+    object::has_references,
+    physics::{
+        BoxCollider, CapsuleCollider, FixedJoint, HingeJoint, MeshCollider, RIGIDBODY, Rigidbody,
+        SphereCollider, SpringJoint,
+    },
+    sprites::SpriteRenderer,
+    ui::{
+        BUTTON, Button, CANVAS, Canvas, CanvasScaler, ContentSizeFitter, GridLayoutGroup,
+        HorizontalLayoutGroup, Image, LayoutElement, RECT_TRANSFORM, RectMask2D, RectTransform,
+        SLIDER, Slider, TOGGLE, Text, Toggle, VerticalLayoutGroup,
+    },
 };
 
 /// Requirements for a component that can be saved and shown in the Inspector.
@@ -51,8 +63,12 @@ pub struct ComponentInfo {
     edit: fn(&mut World, Entity, &mut EditFn<'_>) -> bool,
     load: fn(&mut World, Entity, &Value, &TypeRegistry) -> Result<(), String>,
     type_name: &'static str,
+    type_id: TypeId,
     fields: Vec<ComponentField>,
     functions: Vec<ComponentFunction>,
+    group: Option<&'static str>,
+    requires: Vec<&'static str>,
+    has_references: bool,
 }
 
 impl ComponentInfo {
@@ -63,8 +79,12 @@ impl ComponentInfo {
             id,
             name: name.into(),
             type_name: T::type_info().type_path_table().ident().unwrap_or(id),
+            type_id: TypeId::of::<T>(),
             fields: fields_of::<T>(),
             functions: Vec::new(),
+            group: None,
+            requires: Vec::new(),
+            has_references: has_references(T::type_info()),
             insert_default: |world, entity| {
                 if let Ok(mut entity) = world.get_entity_mut(entity) {
                     entity.insert(T::default());
@@ -125,6 +145,21 @@ impl ComponentInfo {
         &self.functions
     }
 
+    /// The class that scripts can use for all components of the group.
+    pub fn group(&self) -> Option<&'static str> {
+        self.group
+    }
+
+    /// Ids of components that are added together with this one.
+    pub fn requires(&self) -> &[&'static str] {
+        &self.requires
+    }
+
+    /// Whether the component can refer to game objects.
+    pub(crate) fn has_references(&self) -> bool {
+        self.has_references
+    }
+
     pub(crate) fn insert_default(&self, world: &mut World, entity: Entity) {
         (self.insert_default)(world, entity);
     }
@@ -171,6 +206,34 @@ impl<T: SceneComponent> ComponentBuilder<'_, T> {
     }
 }
 
+impl<T> ComponentBuilder<'_, T> {
+    /// Like [`function`](Self::function), for a function that works on the world.
+    /// It is only called for objects with the component.
+    pub fn world_function<F, M>(self, name: &'static str, parameters: F::Names, function: F) -> Self
+    where
+        F: WorldFunction<M>,
+    {
+        self.info
+            .functions
+            .push(ComponentFunction::in_world::<F, M>(
+                name, parameters, function,
+            ));
+        self
+    }
+
+    /// `name` is a class in `physics.cs` or `ui.cs` that is the base of several components.
+    fn group(self, name: &'static str) -> Self {
+        self.info.group = Some(name);
+        self
+    }
+
+    /// Adding this component also adds the one with this id.
+    pub fn requires(self, id: &'static str) -> Self {
+        self.info.requires.push(id);
+        self
+    }
+}
+
 /// The types of components that scenes can contain, in registration order.
 #[derive(Default)]
 pub struct ComponentRegistry {
@@ -181,9 +244,58 @@ pub struct ComponentRegistry {
 
 impl ComponentRegistry {
     pub fn with_engine_components() -> Self {
-        fn add<T: SceneComponent>(registry: &mut ComponentRegistry, id: &'static str, name: &str) {
-            let added = registry.register::<T>(id, name).is_some();
-            debug_assert!(added, "duplicate component id");
+        fn add<'a, T: SceneComponent>(
+            registry: &'a mut ComponentRegistry,
+            id: &'static str,
+            name: &str,
+        ) -> Option<ComponentBuilder<'a, T>> {
+            let builder = registry.register::<T>(id, name);
+            debug_assert!(builder.is_some(), "duplicate component id");
+            builder
+        }
+        fn add_ui(registry: &mut ComponentRegistry) {
+            add::<RectTransform>(registry, RECT_TRANSFORM, "Rect Transform");
+            macro_rules! add_elements {
+                ($($type:ty, $id:literal, $name:literal;)*) => {$(
+                    add::<$type>(registry, $id, $name)
+                        .map(|builder| builder.requires(RECT_TRANSFORM));
+                )*};
+            }
+            add::<Canvas>(registry, CANVAS, "Canvas")
+                .map(|builder| builder.requires(RECT_TRANSFORM));
+            add_elements! {
+                CanvasScaler, "engine.canvas_scaler", "Canvas Scaler";
+                Image, "engine.image", "Image";
+                Text, "engine.text", "Text";
+                RectMask2D, "engine.rect_mask_2d", "Rect Mask 2D";
+                HorizontalLayoutGroup, "engine.horizontal_layout_group", "Horizontal Layout Group";
+                VerticalLayoutGroup, "engine.vertical_layout_group", "Vertical Layout Group";
+                GridLayoutGroup, "engine.grid_layout_group", "Grid Layout Group";
+                LayoutElement, "engine.layout_element", "Layout Element";
+                ContentSizeFitter, "engine.content_size_fitter", "Content Size Fitter";
+            }
+        }
+        fn add_selectable<T: SceneComponent>(
+            registry: &mut ComponentRegistry,
+            id: &'static str,
+            name: &str,
+        ) {
+            add::<T>(registry, id, name)
+                .map(|builder| builder.group("Selectable").requires(RECT_TRANSFORM));
+        }
+        fn add_collider<T: SceneComponent>(
+            registry: &mut ComponentRegistry,
+            id: &'static str,
+            name: &str,
+        ) {
+            add::<T>(registry, id, name).map(|builder| builder.group("Collider"));
+        }
+        fn add_joint<T: SceneComponent>(
+            registry: &mut ComponentRegistry,
+            id: &'static str,
+            name: &str,
+        ) {
+            add::<T>(registry, id, name).map(|builder| builder.group("Joint").requires(RIGIDBODY));
         }
         let mut registry = Self::default();
         add::<Transform>(&mut registry, "engine.transform", "Transform");
@@ -194,6 +306,25 @@ impl ComponentRegistry {
             "engine.directional_light",
             "Directional Light",
         );
+        add::<SpriteRenderer>(&mut registry, "engine.sprite_renderer", "Sprite Renderer");
+        add_ui(&mut registry);
+        add_selectable::<Button>(&mut registry, BUTTON, "Button");
+        add_selectable::<Slider>(&mut registry, SLIDER, "Slider");
+        add_selectable::<Toggle>(&mut registry, TOGGLE, "Toggle");
+        add::<EventSystem>(&mut registry, EVENT_SYSTEM, "Event System");
+        add::<PlayerInput>(&mut registry, PLAYER_INPUT, "Player Input");
+        add::<Rigidbody>(&mut registry, RIGIDBODY, "Rigidbody");
+        add_collider::<BoxCollider>(&mut registry, "engine.box_collider", "Box Collider");
+        add_collider::<SphereCollider>(&mut registry, "engine.sphere_collider", "Sphere Collider");
+        add_collider::<CapsuleCollider>(
+            &mut registry,
+            "engine.capsule_collider",
+            "Capsule Collider",
+        );
+        add_collider::<MeshCollider>(&mut registry, "engine.mesh_collider", "Mesh Collider");
+        add_joint::<FixedJoint>(&mut registry, "engine.fixed_joint", "Fixed Joint");
+        add_joint::<HingeJoint>(&mut registry, "engine.hinge_joint", "Hinge Joint");
+        add_joint::<SpringJoint>(&mut registry, "engine.spring_joint", "Spring Joint");
         registry
     }
 
@@ -211,6 +342,16 @@ impl ComponentRegistry {
         self.by_id.insert(id, self.components.len());
         self.components.push(ComponentInfo::new::<T>(id, name));
         let info = self.components.last_mut()?;
+        Some(ComponentBuilder {
+            info,
+            component: PhantomData,
+        })
+    }
+
+    /// Adds to a component that is already registered.
+    pub fn extend<T: SceneComponent>(&mut self, id: &str) -> Option<ComponentBuilder<'_, T>> {
+        let info = self.components.get_mut(*self.by_id.get(id)?)?;
+        debug_assert!(info.type_id == TypeId::of::<T>(), "wrong type for `{id}`");
         Some(ComponentBuilder {
             info,
             component: PhantomData,

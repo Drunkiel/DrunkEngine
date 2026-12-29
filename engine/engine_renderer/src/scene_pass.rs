@@ -1,22 +1,25 @@
 //! Draws scenes into textures that the user interface shows.
 
-use std::{collections::HashMap, io::Cursor, mem::offset_of, rc::Rc};
+use std::{collections::HashMap, io::Cursor, mem::offset_of, ops::Range, rc::Rc};
 
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use egui::TextureId;
 use egui_ash_renderer::{allocator::DefaultAllocator, vulkan};
 use engine_scene::{
+    components::Color,
     glam::{Mat4, Vec4},
     mesh::{PrimitiveMesh, Vertex},
-    render::{LineVertex, RenderView},
+    render::{Frustum, LineVertex, RenderView},
+    sprites::SpriteVertex,
 };
 
 use crate::{
-    RendererError, ViewportFrame,
+    RenderStats, RendererError, ViewportFrame,
     device::Device,
     error::VkResultExt,
     memory::{Buffer, Image},
+    textures::SpriteTextures,
 };
 
 type UiRenderer = egui_ash_renderer::Renderer<DefaultAllocator>;
@@ -52,7 +55,12 @@ pub(crate) struct ScenePass {
     meshes: Meshes,
     mesh_pipeline: vk::Pipeline,
     line_pipeline: vk::Pipeline,
+    sprite_pipeline: vk::Pipeline,
+    overlay_pipeline: vk::Pipeline,
     pipeline_layout: vk::PipelineLayout,
+    /// For pipelines that use the textures of sprites.
+    sprite_layout: vk::PipelineLayout,
+    sprite_textures: SpriteTextures,
     view_layout: vk::DescriptorSetLayout,
     texture_layout: vk::DescriptorSetLayout,
     sampler: vk::Sampler,
@@ -71,7 +79,11 @@ impl ScenePass {
             meshes: Meshes::new(device.clone())?,
             mesh_pipeline: vk::Pipeline::null(),
             line_pipeline: vk::Pipeline::null(),
+            sprite_pipeline: vk::Pipeline::null(),
+            overlay_pipeline: vk::Pipeline::null(),
             pipeline_layout: vk::PipelineLayout::null(),
+            sprite_layout: vk::PipelineLayout::null(),
+            sprite_textures: SpriteTextures::new(device.clone())?,
             view_layout: vk::DescriptorSetLayout::null(),
             texture_layout: vk::DescriptorSetLayout::null(),
             sampler: vk::Sampler::null(),
@@ -110,8 +122,23 @@ impl ScenePass {
         pass.pipeline_layout = unsafe { device.create_pipeline_layout(&layout_info, None) }
             .context("create a pipeline layout")?;
 
-        [pass.mesh_pipeline, pass.line_pipeline] =
-            create_pipelines(device, pass.pipeline_layout, pass.render_pass)?;
+        let set_layouts = [pass.view_layout, pass.sprite_textures.layout()];
+        let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+        // SAFETY: as above.
+        pass.sprite_layout = unsafe { device.create_pipeline_layout(&layout_info, None) }
+            .context("create a pipeline layout")?;
+
+        [
+            pass.mesh_pipeline,
+            pass.line_pipeline,
+            pass.sprite_pipeline,
+            pass.overlay_pipeline,
+        ] = create_pipelines(
+            device,
+            pass.pipeline_layout,
+            pass.sprite_layout,
+            pass.render_pass,
+        )?;
         Ok(pass)
     }
 
@@ -129,6 +156,7 @@ impl ScenePass {
             }
             used
         });
+        self.sprite_textures.begin();
         for frame in frames {
             let max = self.device.max_texture_side;
             let extent = vk::Extent2D {
@@ -146,10 +174,25 @@ impl ScenePass {
                 }
             }
             if let Some(viewport) = self.viewports.get_mut(&frame.id) {
-                viewport.upload(&frame.view)?;
+                viewport.upload(&frame.view, &mut self.sprite_textures)?;
             }
         }
         Ok(())
+    }
+
+    pub fn stats(&self) -> RenderStats {
+        let mut stats = RenderStats::default();
+        for viewport in self.viewports.values() {
+            stats.objects += viewport.sprite_objects;
+            let indices: u32 = viewport.sprite_draws.iter().map(|d| d.index_count).sum();
+            stats.triangles += u64::from(indices / 3);
+        }
+        for draw in self.viewports.values().flat_map(|viewport| &viewport.draws) {
+            stats.objects += draw.count;
+            let triangles = draw.mesh.data().indices.len() / 3;
+            stats.triangles += u64::from(draw.count) * triangles as u64;
+        }
+        stats
     }
 
     /// The texture with the picture of a viewport.
@@ -158,7 +201,8 @@ impl ScenePass {
     }
 
     /// Records drawing all viewports. Must be called outside of a render pass.
-    pub fn record(&self, commands: vk::CommandBuffer) {
+    pub fn record(&mut self, commands: vk::CommandBuffer) {
+        self.sprite_textures.record_uploads(commands);
         for viewport in self.viewports.values() {
             self.record_viewport(commands, viewport);
         }
@@ -239,16 +283,80 @@ impl ScenePass {
                 );
             }
 
-            if viewport.line_vertices > 0 {
-                device.cmd_bind_pipeline(
-                    commands,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.line_pipeline,
-                );
-                device.cmd_bind_vertex_buffers(commands, 0, &[viewport.lines.raw], &[0]);
-                device.cmd_draw(commands, viewport.line_vertices, 1, 0, 0);
-            }
+            let background = viewport.background_lines;
+            self.record_lines(commands, viewport, 0..background);
+            self.record_sprites(commands, viewport, false);
+            self.record_lines(commands, viewport, background..viewport.line_vertices);
+            self.record_sprites(commands, viewport, true);
             device.cmd_end_render_pass(commands);
+        }
+    }
+
+    /// # Safety
+    /// As for the draws in `record_viewport`, from where this is called.
+    unsafe fn record_lines(
+        &self,
+        commands: vk::CommandBuffer,
+        viewport: &Viewport,
+        vertices: Range<u32>,
+    ) {
+        if vertices.is_empty() {
+            return;
+        }
+        let device = &self.device.raw;
+        let point = vk::PipelineBindPoint::GRAPHICS;
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            device.cmd_bind_pipeline(commands, point, self.line_pipeline);
+            device.cmd_bind_vertex_buffers(commands, 0, &[viewport.lines.raw], &[0]);
+            device.cmd_draw(commands, vertices.len() as u32, 1, vertices.start, 0);
+        }
+    }
+
+    /// # Safety
+    /// As for the draws in `record_viewport`, from where this is called.
+    unsafe fn record_sprites(
+        &self,
+        commands: vk::CommandBuffer,
+        viewport: &Viewport,
+        is_overlay: bool,
+    ) {
+        let device = &self.device.raw;
+        let mut draws = viewport
+            .sprite_draws
+            .iter()
+            .filter(|draw| draw.is_overlay == is_overlay)
+            .peekable();
+        if draws.peek().is_none() {
+            return;
+        }
+        let pipeline = if is_overlay {
+            self.overlay_pipeline
+        } else {
+            self.sprite_pipeline
+        };
+        let point = vk::PipelineBindPoint::GRAPHICS;
+        // SAFETY: guaranteed by the caller. Both layouts have the same first set, so it
+        // stays bound for the pipelines that follow.
+        unsafe {
+            device.cmd_bind_pipeline(commands, point, pipeline);
+            let vertices = [viewport.sprite_vertices.raw];
+            device.cmd_bind_vertex_buffers(commands, 0, &vertices, &[0]);
+            let indices = viewport.sprite_indices.raw;
+            device.cmd_bind_index_buffer(commands, indices, 0, vk::IndexType::UINT32);
+            for draw in draws {
+                let sets = [viewport.view_set, draw.texture];
+                device.cmd_bind_descriptor_sets(commands, point, self.sprite_layout, 0, &sets, &[]);
+                device.cmd_draw_indexed(commands, draw.index_count, 1, draw.first_index, 0, 0);
+            }
+            device.cmd_bind_descriptor_sets(
+                commands,
+                point,
+                self.pipeline_layout,
+                0,
+                &[viewport.view_set],
+                &[],
+            );
         }
     }
 }
@@ -260,7 +368,10 @@ impl Drop for ScenePass {
         unsafe {
             device.destroy_pipeline(self.mesh_pipeline, None);
             device.destroy_pipeline(self.line_pipeline, None);
+            device.destroy_pipeline(self.sprite_pipeline, None);
+            device.destroy_pipeline(self.overlay_pipeline, None);
             device.destroy_pipeline_layout(self.pipeline_layout, None);
+            device.destroy_pipeline_layout(self.sprite_layout, None);
             device.destroy_descriptor_set_layout(self.view_layout, None);
             device.destroy_descriptor_set_layout(self.texture_layout, None);
             device.destroy_sampler(self.sampler, None);
@@ -326,6 +437,14 @@ struct Draw {
     count: u32,
 }
 
+/// Triangles of sprites with the same texture.
+struct SpriteDraw {
+    texture: vk::DescriptorSet,
+    is_overlay: bool,
+    first_index: u32,
+    index_count: u32,
+}
+
 /// A picture of a scene and the data to draw it.
 struct Viewport {
     extent: vk::Extent2D,
@@ -337,9 +456,15 @@ struct Viewport {
     view_buffer: Buffer,
     instances: Buffer,
     lines: Buffer,
+    sprite_vertices: Buffer,
+    sprite_indices: Buffer,
+    sprite_draws: Vec<SpriteDraw>,
+    sprite_objects: u32,
     background: [f32; 3],
     draws: Vec<Draw>,
     line_vertices: u32,
+    /// The first ones, which are drawn before sprites.
+    background_lines: u32,
     /// Multisampled color and depth, and the finished picture.
     images: [Image; 3],
     device: Rc<Device>,
@@ -400,9 +525,14 @@ impl Viewport {
             )?,
             instances: buffer(vk::BufferUsageFlags::VERTEX_BUFFER, 0)?,
             lines: buffer(vk::BufferUsageFlags::VERTEX_BUFFER, 0)?,
+            sprite_vertices: buffer(vk::BufferUsageFlags::VERTEX_BUFFER, 0)?,
+            sprite_indices: buffer(vk::BufferUsageFlags::INDEX_BUFFER, 0)?,
+            sprite_draws: Vec::new(),
+            sprite_objects: 0,
             background: [0.0; 3],
             draws: Vec::new(),
             line_vertices: 0,
+            background_lines: 0,
             images,
             device: pass.device.clone(),
         };
@@ -464,7 +594,11 @@ impl Viewport {
         Ok(viewport)
     }
 
-    fn upload(&mut self, view: &RenderView) -> Result<(), RendererError> {
+    fn upload(
+        &mut self,
+        view: &RenderView,
+        textures: &mut SpriteTextures,
+    ) -> Result<(), RendererError> {
         let uniform = ViewUniform {
             view_projection: view.projection * view.view,
             camera_position: view.view.inverse().w_axis,
@@ -475,15 +609,28 @@ impl Viewport {
         self.view_buffer
             .write(vk::BufferUsageFlags::UNIFORM_BUFFER, &[uniform])?;
 
+        let frustum = Frustum::new(uniform.view_projection);
         let mut instances = Vec::with_capacity(view.meshes.len());
+        // Many objects have the same color, and the conversion takes time.
+        let mut color = Color::WHITE;
+        let mut linear = color.to_linear();
         self.draws.clear();
         for mesh in PrimitiveMesh::ALL {
             let first_instance = instances.len() as u32;
-            let same_mesh = view.meshes.iter().filter(|instance| instance.mesh == mesh);
-            instances.extend(same_mesh.map(|instance| Instance {
-                transform: instance.transform,
-                color: instance.color.to_linear().extend(1.0),
-            }));
+            for instance in view.meshes.iter().filter(|instance| instance.mesh == mesh) {
+                let (center, radius) = mesh.bounding_sphere(instance.transform);
+                if !frustum.contains_sphere(center, radius) {
+                    continue;
+                }
+                if instance.color != color {
+                    color = instance.color;
+                    linear = color.to_linear();
+                }
+                instances.push(Instance {
+                    transform: instance.transform,
+                    color: linear.extend(1.0),
+                });
+            }
             let count = instances.len() as u32 - first_instance;
             if count > 0 {
                 self.draws.push(Draw {
@@ -498,6 +645,22 @@ impl Viewport {
         self.lines
             .write(vk::BufferUsageFlags::VERTEX_BUFFER, &view.lines)?;
         self.line_vertices = view.lines.len() as u32;
+        self.background_lines = view.background_lines.min(view.lines.len()) as u32;
+        let sprites = &view.sprites;
+        self.sprite_vertices
+            .write(vk::BufferUsageFlags::VERTEX_BUFFER, &sprites.vertices)?;
+        self.sprite_indices
+            .write(vk::BufferUsageFlags::INDEX_BUFFER, &sprites.indices)?;
+        self.sprite_objects = sprites.objects;
+        self.sprite_draws.clear();
+        for batch in &sprites.batches {
+            self.sprite_draws.push(SpriteDraw {
+                texture: textures.get(&batch.texture)?,
+                is_overlay: batch.is_overlay,
+                first_index: batch.first_index,
+                index_count: batch.index_count,
+            });
+        }
         let background = view.background;
         self.background = [background.r, background.g, background.b];
         Ok(())
@@ -608,12 +771,13 @@ fn create_render_pass(
     unsafe { device.create_render_pass(&info, None) }.context("create a render pass")
 }
 
-/// Returns the pipelines for meshes and for lines.
+/// Returns the pipelines for meshes, lines, sprites and overlays.
 fn create_pipelines(
     device: &ash::Device,
     layout: vk::PipelineLayout,
+    sprite_layout: vk::PipelineLayout,
     render_pass: vk::RenderPass,
-) -> Result<[vk::Pipeline; 2], RendererError> {
+) -> Result<[vk::Pipeline; 4], RendererError> {
     let code = include_bytes!(concat!(env!("OUT_DIR"), "/scene.spv"));
     let code = ash::util::read_spv(&mut Cursor::new(code)).map_err(RendererError::Shader)?;
     let module_info = vk::ShaderModuleCreateInfo::default().code(&code);
@@ -661,6 +825,26 @@ fn create_pipelines(
         attribute(0, 0, vec3, offset_of!(LineVertex, position)),
         attribute(1, 0, vec4, offset_of!(LineVertex, color)),
     ];
+    let sprite_bindings = [vk::VertexInputBindingDescription {
+        binding: 0,
+        stride: size_of::<SpriteVertex>() as u32,
+        input_rate: vk::VertexInputRate::VERTEX,
+    }];
+    let sprite_attributes = [
+        attribute(0, 0, vec3, offset_of!(SpriteVertex, position)),
+        attribute(
+            1,
+            0,
+            vk::Format::R32G32_SFLOAT,
+            offset_of!(SpriteVertex, uv),
+        ),
+        attribute(
+            2,
+            0,
+            vk::Format::R8G8B8A8_UNORM,
+            offset_of!(SpriteVertex, color),
+        ),
+    ];
 
     let stage = |stage, name| {
         vk::PipelineShaderStageCreateInfo::default()
@@ -676,6 +860,17 @@ fn create_pipelines(
         stage(vk::ShaderStageFlags::VERTEX, c"line_vertex"),
         stage(vk::ShaderStageFlags::FRAGMENT, c"line_fragment"),
     ];
+    let sprite_stages = [
+        stage(vk::ShaderStageFlags::VERTEX, c"sprite_vertex"),
+        stage(vk::ShaderStageFlags::FRAGMENT, c"sprite_fragment"),
+    ];
+    let overlay_stages = [
+        stage(vk::ShaderStageFlags::VERTEX, c"overlay_vertex"),
+        stage(vk::ShaderStageFlags::FRAGMENT, c"sprite_fragment"),
+    ];
+    let sprite_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&sprite_bindings)
+        .vertex_attribute_descriptions(&sprite_attributes);
     let mesh_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&mesh_bindings)
         .vertex_attribute_descriptions(&mesh_attributes);
@@ -704,6 +899,7 @@ fn create_pipelines(
     let line_depth = mesh_depth
         .depth_write_enable(false)
         .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+    let overlay_depth = vk::PipelineDepthStencilStateCreateInfo::default();
     let opaque = [vk::PipelineColorBlendAttachmentState::default()
         .color_write_mask(vk::ColorComponentFlags::RGBA)];
     let transparent = [vk::PipelineColorBlendAttachmentState::default()
@@ -716,6 +912,9 @@ fn create_pipelines(
         .src_alpha_blend_factor(vk::BlendFactor::ZERO)
         .dst_alpha_blend_factor(vk::BlendFactor::ONE)
         .alpha_blend_op(vk::BlendOp::ADD)];
+    // The colors of sprites are multiplied by their alpha already.
+    let multiplied = [transparent[0].src_color_blend_factor(vk::BlendFactor::ONE)];
+    let sprite_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&multiplied);
     let mesh_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&opaque);
     let line_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&transparent);
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
@@ -742,6 +941,20 @@ fn create_pipelines(
             .input_assembly_state(&lines)
             .depth_stencil_state(&line_depth)
             .color_blend_state(&line_blend),
+        common
+            .stages(&sprite_stages)
+            .vertex_input_state(&sprite_input)
+            .input_assembly_state(&triangles)
+            .depth_stencil_state(&line_depth)
+            .color_blend_state(&sprite_blend)
+            .layout(sprite_layout),
+        common
+            .stages(&overlay_stages)
+            .vertex_input_state(&sprite_input)
+            .input_assembly_state(&triangles)
+            .depth_stencil_state(&overlay_depth)
+            .color_blend_state(&sprite_blend)
+            .layout(sprite_layout),
     ];
     // SAFETY: the states above match the shader and the render pass.
     let result =
@@ -749,7 +962,7 @@ fn create_pipelines(
     // SAFETY: pipelines do not need the module once they have been created.
     unsafe { device.destroy_shader_module(module, None) };
     match result {
-        Ok(pipelines) => Ok([pipelines[0], pipelines[1]]),
+        Ok(pipelines) => Ok(std::array::from_fn(|index| pipelines[index])),
         Err((pipelines, error)) => {
             for pipeline in pipelines {
                 // SAFETY: the pipeline is null or was just created and is not used.

@@ -13,6 +13,24 @@ pub const SCENE_EXTENSION: &str = "scene";
 /// Extension of scripts.
 pub const SCRIPT_EXTENSION: &str = "cs";
 
+/// Extension of files with input actions.
+pub const INPUT_ACTIONS_EXTENSION: &str = "inputactions";
+
+/// Extension of the files with import settings, added to the whole name of the asset.
+const META_EXTENSION: &str = "meta";
+
+/// The file with the import settings of an asset.
+pub fn meta_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".");
+    name.push(META_EXTENSION);
+    name.into()
+}
+
+fn is_meta(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == META_EXTENSION)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetEntry {
     pub path: PathBuf,
@@ -47,7 +65,7 @@ pub fn list(folder: &Path) -> Result<Vec<AssetEntry>, ProjectError> {
             is_folder: path.is_dir(),
             path,
         };
-        if !asset.file_name().starts_with('.') {
+        if !asset.file_name().starts_with('.') && !is_meta(&asset.path) {
             entries.push(asset);
         }
     }
@@ -107,15 +125,27 @@ pub fn rename(path: &Path, name: &str) -> Result<PathBuf, ProjectError> {
         return Err(ProjectError::AlreadyExists(new_path));
     }
     fs::rename(path, &new_path).map_err(|source| io_error(path, source))?;
+    let meta = meta_path(path);
+    if meta.exists() {
+        fs::rename(&meta, meta_path(&new_path)).map_err(|source| io_error(&meta, source))?;
+    }
     Ok(new_path)
 }
 
 /// Moves a file or folder to the trash of the system.
 pub fn delete(path: &Path) -> Result<(), ProjectError> {
-    trash::delete(path).map_err(|source| ProjectError::Trash {
-        path: path.to_owned(),
-        source,
-    })
+    let to_trash = |path: &Path| {
+        trash::delete(path).map_err(|source| ProjectError::Trash {
+            path: path.to_owned(),
+            source,
+        })
+    };
+    to_trash(path)?;
+    let meta = meta_path(path);
+    if meta.exists() {
+        to_trash(&meta)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -127,7 +157,7 @@ mod tests {
     fn lists_folders_first_and_skips_hidden_files() {
         let folder = TestFolder::new();
         fs::create_dir(folder.0.join("Zoo")).unwrap();
-        for name in ["b.txt", "A.scene", ".hidden"] {
+        for name in ["b.txt", "A.scene", ".hidden", "b.txt.meta"] {
             fs::write(folder.0.join(name), "").unwrap();
         }
         let entries = list(&folder.0).unwrap();
@@ -150,6 +180,7 @@ mod tests {
         let folder = TestFolder::new();
         let path = folder.0.join("a.scene");
         fs::write(&path, "a").unwrap();
+        fs::write(meta_path(&path), "settings").unwrap();
         fs::write(folder.0.join("b.scene"), "b").unwrap();
 
         assert!(matches!(
@@ -162,6 +193,8 @@ mod tests {
         ));
         let renamed = rename(&path, "c").unwrap();
         assert!(renamed.ends_with("c.scene"));
-        assert_eq!(fs::read_to_string(renamed).unwrap(), "a");
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), "a");
+        assert_eq!(meta_path(&renamed), folder.0.join("c.scene.meta"));
+        assert!(meta_path(&renamed).exists() && !meta_path(&path).exists());
     }
 }

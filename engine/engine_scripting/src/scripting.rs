@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     path::Path,
     sync::{
         Arc,
@@ -8,17 +9,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+use engine_input::{ActionAsset, InputSystem};
+use engine_physics::{CollisionMessage, Messages};
 use engine_project::sections::InputAxis;
-use engine_scene::{ComponentRegistry, ObjectId, Scene};
+use engine_scene::{
+    ComponentRegistry, ObjectId, Scene, engine_assets::AssetLibrary, ui::events::UiMessage,
+};
 use serde_json::Value;
 
 use crate::{
     ScriptClass,
     compiler::{BuildResult, ScriptProject, SourceFile},
-    input::{GameInput, InputState},
+    input_class::InputAsset,
     managed,
     native::{self, enter, take_text},
-    runtime::{FrameInfo, Runtime},
+    runtime::{FrameInfo, Runtime, length},
 };
 
 /// How often the files are checked for changes.
@@ -46,6 +51,13 @@ pub struct Frame {
     pub fixed_delta: f64,
 }
 
+/// Who made the game, for the place of its files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Application {
+    pub company: String,
+    pub product: String,
+}
+
 /// Compiles and runs the scripts of a project. There is one .NET per process, so
 /// only one game can run at a time.
 #[derive(Default)]
@@ -55,7 +67,8 @@ pub struct Scripting {
     classes: Vec<ScriptClass>,
     runtime: Option<Runtime>,
     is_running: bool,
-    pub input: GameInput,
+    /// What the player does. Works without scripts, too.
+    pub input: InputSystem,
 }
 
 struct OpenProject {
@@ -63,13 +76,17 @@ struct OpenProject {
     registry: Arc<ComponentRegistry>,
     /// The files that were compiled last.
     compiled: Vec<SourceFile>,
+    /// The files with input actions, and whether they were changed since they were compiled.
+    input_actions: Vec<InputAsset>,
+    has_new_input_actions: bool,
     build: Option<Receiver<Result<BuildResult, String>>>,
     checked_at: Option<Instant>,
 }
 
 impl Scripting {
-    /// Starts to compile the scripts of a project. `registry` contains the
-    /// components that scripts can use.
+    /// Uses the scripts of a project. They are compiled by [`compile_changes`](
+    /// Self::compile_changes) and [`poll`](Self::poll). `registry` contains the components
+    /// that scripts can use.
     pub fn open_project(&mut self, root: &Path, registry: &Arc<ComponentRegistry>) {
         self.classes.clear();
         self.status = ScriptStatus::Empty;
@@ -77,10 +94,11 @@ impl Scripting {
             files: ScriptProject::new(root),
             registry: registry.clone(),
             compiled: Vec::new(),
+            input_actions: Vec::new(),
+            has_new_input_actions: false,
             build: None,
             checked_at: None,
         });
-        self.compile_changes();
     }
 
     pub fn status(&self) -> ScriptStatus {
@@ -94,6 +112,35 @@ impl Scripting {
 
     pub fn class(&self, name: &str) -> Option<&ScriptClass> {
         self.classes.iter().find(|class| class.name == name)
+    }
+
+    /// The classes that receive messages from physics.
+    pub fn listeners(&self) -> BTreeMap<String, Messages> {
+        self.classes
+            .iter()
+            .filter(|class| class.messages() != Messages::NONE)
+            .map(|class| (class.name.clone(), class.messages()))
+            .collect()
+    }
+
+    /// Sets the names of the layers, in the order of their numbers.
+    pub fn set_layers(&mut self, names: &[String]) {
+        native::set_layers(names);
+    }
+
+    /// Sets the names that decide where the game keeps its files.
+    pub fn set_application(&mut self, application: &Application) {
+        native::set_application(application);
+    }
+
+    /// Sets the input actions for which classes are generated.
+    pub fn set_input_actions(&mut self, assets: Vec<InputAsset>) {
+        if let Some(project) = &mut self.project
+            && project.input_actions != assets
+        {
+            project.input_actions = assets;
+            project.has_new_input_actions = true;
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -126,11 +173,12 @@ impl Scripting {
             return;
         }
         let sources = project.files.sources();
-        if sources == project.compiled {
+        if sources == project.compiled && !project.has_new_input_actions {
             return;
         }
         let has_sources = !sources.is_empty();
         project.compiled = sources;
+        project.has_new_input_actions = false;
         if !has_sources {
             self.classes.clear();
             self.status = ScriptStatus::Empty;
@@ -144,7 +192,10 @@ impl Scripting {
             );
             return;
         }
-        if let Err(error) = project.files.write_files(&project.registry) {
+        if let Err(error) = project
+            .files
+            .write_files(&project.registry, &project.input_actions)
+        {
             self.status = ScriptStatus::Failed;
             log::error!("could not write the C# project: {error}");
             return;
@@ -228,28 +279,37 @@ impl Scripting {
         {
             runtime.start_game(time_scale as f32);
             self.is_running = true;
-            // Input from before the start does not count.
-            self.input = GameInput::default();
         }
     }
 
-    /// Starts new scripts and calls FixedUpdate as often as needed, then Update.
-    pub fn update(
+    /// Starts new scripts and tells them about input. Every frame begins with this, after
+    /// [`InputSystem::update`].
+    pub fn begin_frame(
         &mut self,
         scene: &mut Scene,
         frame: &Frame,
-        fixed_steps: u32,
         axes: &[InputAxis],
+        ui_messages: &[UiMessage],
     ) {
-        let input = self.input.take();
-        native::set_input(axes, input.held);
-        self.run(scene, |runtime| {
-            runtime.begin_frame(&frame_info(frame, input));
-            for _ in 0..fixed_steps {
-                runtime.fixed_update();
-            }
-            runtime.update();
-        });
+        native::set_axes(axes);
+        let info = frame_info(frame, &self.input, ui_messages);
+        self.run(scene, |runtime| runtime.begin_frame(&info));
+    }
+
+    /// Calls FixedUpdate, before a step of physics.
+    pub fn fixed_update(&mut self, scene: &mut Scene) {
+        self.run(scene, Runtime::fixed_update);
+    }
+
+    /// Calls OnCollisionEnter and similar methods, all in one call of C#.
+    pub fn send_collisions(&mut self, scene: &mut Scene, messages: &[CollisionMessage]) {
+        if !messages.is_empty() {
+            self.run(scene, |runtime| runtime.send_collisions(messages));
+        }
+    }
+
+    pub fn update(&mut self, scene: &mut Scene) {
+        self.run(scene, Runtime::update);
     }
 
     /// Calls LateUpdate and removes destroyed objects.
@@ -304,21 +364,42 @@ impl Scripting {
     }
 
     /// Calls C# if the game is running.
-    fn run(&self, scene: &mut Scene, call: impl FnOnce(Runtime)) {
+    fn run(&mut self, scene: &mut Scene, call: impl FnOnce(Runtime)) {
         if let Some(runtime) = self.runtime.filter(|_| self.is_running) {
-            enter(scene, || call(runtime));
+            enter(scene, &mut self.input, || call(runtime));
         }
     }
 }
 
-fn frame_info(frame: &Frame, input: InputState) -> FrameInfo {
+/// The files with input actions that can be read. Reports the others.
+pub fn read_input_actions(assets: &AssetLibrary) -> Vec<InputAsset> {
+    let files = assets.all_input_actions().into_iter();
+    files
+        .filter_map(|file| match ActionAsset::parse(&file.text) {
+            Ok(asset) => Some((file.id, file.name.clone(), asset)),
+            Err(error) => {
+                log::error!("could not read {}: {error}", file.path.display());
+                None
+            }
+        })
+        .collect()
+}
+
+fn frame_info(frame: &Frame, input: &InputSystem, ui_messages: &[UiMessage]) -> FrameInfo {
     FrameInfo {
         time: frame.time,
         delta: frame.delta as f32,
         unscaled_delta: frame.unscaled_delta as f32,
         fixed_delta: frame.fixed_delta as f32,
         padding: 0.0,
-        input,
+        input: *input.state(),
+        actions: input.actions().as_ptr(),
+        action_events: input.events().as_ptr(),
+        ui_messages: ui_messages.as_ptr(),
+        action_count: length(input.actions().len()),
+        action_event_count: length(input.events().len()),
+        ui_message_count: length(ui_messages.len()),
+        end_padding: 0,
     }
 }
 

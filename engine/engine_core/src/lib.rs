@@ -2,9 +2,11 @@
 //!
 //! This crate must not depend on any UI or graphics library.
 
+mod frame_rate;
 mod frame_stats;
 pub mod logging;
 
+pub use frame_rate::{FrameRate, FrameRateSummary};
 pub use frame_stats::FrameStats;
 pub use logging::LogBuffer;
 

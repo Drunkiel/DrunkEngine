@@ -11,46 +11,72 @@ use std::{
     ptr, slice,
 };
 
+use engine_input::{GamepadState, InputSystem, axis_value, display_name};
+use engine_physics::{Physics, QueryOptions, RayHit};
 use engine_project::sections::InputAxis;
 use engine_scene::{
-    ObjectId, Scene,
+    GameObject, ObjectId, Scene,
+    assets::{Assets, SpriteReference},
     components::{Time, Transform},
     glam::{Mat4, Quat, Vec3},
+    input::{NotificationBehavior, PlayerInput},
     mesh::PrimitiveMesh,
     templates::ObjectTemplate,
+    ui::{Button, EventArgument, EventCalls, Slider, Toggle, events::UiState},
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
-use crate::input::{KeySet, axis_value};
+use crate::Application;
 
 thread_local! {
     static SCENE: Cell<*mut Scene> = const { Cell::new(ptr::null_mut()) };
     static RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static RETURNED_TEXT: RefCell<String> = const { RefCell::new(String::new()) };
-    static INPUT: RefCell<(Vec<InputAxis>, KeySet)> = RefCell::default();
+    static LAYERS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static INPUT: Cell<*mut InputSystem> = const { Cell::new(ptr::null_mut()) };
+    static AXES: RefCell<Vec<InputAxis>> = const { RefCell::new(Vec::new()) };
+    static APPLICATION: RefCell<Application> = RefCell::default();
 }
 
-/// Lets C# use the scene while `run` calls it.
-pub fn enter<R>(scene: &mut Scene, run: impl FnOnce() -> R) -> R {
+/// Lets C# use the scene and the input while `run` calls it.
+pub fn enter<R>(scene: &mut Scene, input: &mut InputSystem, run: impl FnOnce() -> R) -> R {
     /// Also resets the pointer if `run` panics.
     struct Leave;
     impl Drop for Leave {
         fn drop(&mut self) {
             SCENE.set(ptr::null_mut());
+            INPUT.set(ptr::null_mut());
         }
     }
     let _leave = Leave;
     SCENE.set(ptr::from_mut(scene));
+    INPUT.set(ptr::from_mut(input));
     run()
 }
 
 /// Sets what `Input.GetAxis` uses.
-pub fn set_input(axes: &[InputAxis], held: KeySet) {
-    INPUT.with_borrow_mut(|input| {
-        if input.0 != axes {
-            input.0 = axes.to_vec();
+pub fn set_axes(new: &[InputAxis]) {
+    AXES.with_borrow_mut(|axes| {
+        if axes != new {
+            *axes = new.to_vec();
         }
-        input.1 = held;
+    });
+}
+
+pub fn set_application(new: &Application) {
+    APPLICATION.with_borrow_mut(|application| {
+        if application != new {
+            *application = new.clone();
+        }
+    });
+}
+
+/// Sets the names that `LayerMask` uses.
+pub fn set_layers(names: &[String]) {
+    LAYERS.with_borrow_mut(|layers| {
+        if layers != names {
+            *layers = names.to_vec();
+        }
     });
 }
 
@@ -68,6 +94,15 @@ fn with_scene<R>(otherwise: R, run: impl FnOnce(&mut Scene) -> R) -> R {
     // while C# runs. The functions below do not call C#, so there is never a second
     // reference.
     run(unsafe { &mut *scene })
+}
+
+fn with_input<R>(otherwise: R, run: impl FnOnce(&mut InputSystem) -> R) -> R {
+    let input = INPUT.get();
+    if input.is_null() {
+        return otherwise;
+    }
+    // SAFETY: as in `with_scene`.
+    run(unsafe { &mut *input })
 }
 
 /// # Safety
@@ -180,7 +215,8 @@ native_functions! {
     fn get_axis(name: *const u8, length: i32) -> f32 {
         // SAFETY: guaranteed by the caller.
         let name = unsafe { text(name, length) };
-        INPUT.with_borrow(|(axes, held)| axis_value(axes, &name, *held).unwrap_or(f32::NAN))
+        let held = with_input(None, |input| Some(input.state().held)).unwrap_or_default();
+        AXES.with_borrow(|axes| axis_value(axes, &name, held).unwrap_or(f32::NAN))
     }
 
     fn exists(id: u64) -> i32 {
@@ -456,6 +492,346 @@ native_functions! {
             });
         });
     }
+
+    /// -1 if the object does not exist.
+    fn get_layer(id: u64) -> i32 {
+        with_scene(-1, |scene| {
+            let object = scene.object(ObjectId::from_raw(id));
+            object.map_or(-1, |object| i32::from(object.layer))
+        })
+    }
+
+    fn set_layer(id: u64, layer: i32) {
+        let layer = u8::try_from(layer).unwrap_or(0);
+        with_scene((), |scene| scene.set_layer(ObjectId::from_raw(id), layer));
+    }
+
+    /// The number of the layer, or -1.
+    fn find_layer(name: *const u8, length: i32) -> i32 {
+        // SAFETY: guaranteed by the caller.
+        let name = unsafe { text(name, length) };
+        LAYERS.with_borrow(|layers| {
+            let index = layers.iter().position(|layer| *layer == name && !name.is_empty());
+            index.and_then(|index| i32::try_from(index).ok()).unwrap_or(-1)
+        })
+    }
+
+    fn get_layer_name(layer: i32) -> i32 {
+        let name = LAYERS.with_borrow(|layers| layers.get(index(layer)).cloned());
+        keep(name.unwrap_or_default().into_bytes())
+    }
+
+    fn get_gravity(target: *mut Vec3) {
+        let gravity = with_scene(Vec3::ZERO, |scene| {
+            let physics = scene.world().get_resource::<Physics>();
+            physics.map_or(Vec3::ZERO, Physics::gravity)
+        });
+        // SAFETY: guaranteed by the caller.
+        unsafe { target.write(gravity) };
+    }
+
+    fn set_gravity(gravity: *const Vec3) {
+        // SAFETY: guaranteed by the caller.
+        let gravity = unsafe { *gravity };
+        with_scene((), |scene| {
+            if let Some(mut physics) = scene.world_mut().get_resource_mut::<Physics>() {
+                physics.set_gravity(gravity);
+            }
+        });
+    }
+
+    fn sync_transforms() {
+        with_scene((), |scene| Physics::sync_transforms(scene.world_mut()));
+    }
+
+    /// A ray, or a sphere if the radius is not zero. Returns whether it hits
+    /// something.
+    fn cast(
+        origin: *const Vec3,
+        radius: f32,
+        direction: *const Vec3,
+        distance: f32,
+        layers: i32,
+        include_triggers: i32,
+        target: *mut RayHit,
+    ) -> i32 {
+        // SAFETY: guaranteed by the caller.
+        let (origin, direction) = unsafe { (*origin, *direction) };
+        let options = query_options(layers, include_triggers);
+        let hit = with_scene(None, |scene| {
+            let world = scene.world_mut();
+            if radius > 0.0 {
+                Physics::sphere_cast(world, origin, radius, direction, distance, options)
+            } else {
+                Physics::raycast(world, origin, direction, distance, options)
+            }
+        });
+        if let Some(hit) = hit {
+            // SAFETY: guaranteed by the caller.
+            unsafe { target.write(hit) };
+        }
+        i32::from(hit.is_some())
+    }
+
+    fn cast_all(
+        origin: *const Vec3,
+        direction: *const Vec3,
+        distance: f32,
+        layers: i32,
+        include_triggers: i32,
+    ) -> i32 {
+        // SAFETY: guaranteed by the caller.
+        let (origin, direction) = unsafe { (*origin, *direction) };
+        let options = query_options(layers, include_triggers);
+        with_scene(0, |scene| {
+            let world = scene.world_mut();
+            keep_hits(&Physics::raycast_all(world, origin, direction, distance, options))
+        })
+    }
+
+    /// A box with half of its size, or a sphere with the radius `size.x` if
+    /// `rotation` is null.
+    fn overlap(
+        center: *const Vec3,
+        size: *const Vec3,
+        rotation: *const [f32; 4],
+        layers: i32,
+        include_triggers: i32,
+    ) -> i32 {
+        // SAFETY: guaranteed by the caller. C# does not align quaternions as `Quat`.
+        let (center, size, rotation) = unsafe { (*center, *size, rotation.as_ref()) };
+        let options = query_options(layers, include_triggers);
+        with_scene(0, |scene| {
+            let world = scene.world_mut();
+            keep_hits(&match rotation {
+                Some(rotation) => {
+                    let rotation = Quat::from_array(*rotation);
+                    Physics::overlap_box(world, center, size, rotation, options)
+                }
+                None => Physics::overlap_sphere(world, center, size.x, options),
+            })
+        })
+    }
+
+    /// -1 if there is no such sprite.
+    fn get_sprite_name(texture: u64, sprite: u64) -> i32 {
+        with_scene(-1, |scene| {
+            let assets = scene.world().resource::<Assets>();
+            match sprite_reference(texture, sprite).get(assets) {
+                Some(sprite) => keep(sprite.name.as_bytes().to_vec()),
+                None => -1,
+            }
+        })
+    }
+
+    /// Does not write a size if there is no such sprite.
+    fn get_sprite_size(texture: u64, sprite: u64, size: *mut [f32; 2]) {
+        with_scene((), |scene| {
+            let assets = scene.world().resource::<Assets>();
+            if let Some(sprite) = sprite_reference(texture, sprite).get(assets) {
+                // SAFETY: guaranteed by the caller.
+                unsafe { *size = sprite.size() };
+            }
+        });
+    }
+
+    /// Returns the number of sprites. Each of them is two ids.
+    fn find_sprites(path: *const u8, length: i32, in_folders: i32) -> i32 {
+        // SAFETY: guaranteed by the caller.
+        let path = unsafe { text(path, length) };
+        with_scene(0, |scene| {
+            let assets = scene.world().resource::<Assets>();
+            let sprites = assets.find_sprites(&path, in_folders != 0);
+            let ids = sprites
+                .iter()
+                .flat_map(|(texture, sprite)| [*texture, u64::from(*sprite)]);
+            keep(ids.flat_map(u64::to_ne_bytes).collect()) / (2 * size_of::<u64>()) as i32
+        })
+    }
+
+    /// 0 if there is no such font.
+    fn find_font(path: *const u8, length: i32) -> u64 {
+        // SAFETY: guaranteed by the caller.
+        let path = unsafe { text(path, length) };
+        with_scene(0, |scene| {
+            let assets = scene.world().resource::<Assets>();
+            assets.find_font(&path).unwrap_or(0)
+        })
+    }
+
+    /// The input actions of the project as JSON: a list of objects with `id`, `name`, the
+    /// position `first` of the first action, and the contents of the file as `file`.
+    fn get_input_assets() -> i32 {
+        with_input(-1, |input| {
+            let assets: Vec<_> = input
+                .assets()
+                .map(|(id, name, asset, first)| {
+                    json!({ "id": id, "name": name, "first": first, "file": asset })
+                })
+                .collect();
+            serde_json::to_vec(&assets).map_or(-1, keep)
+        })
+    }
+
+    fn set_action_enabled(action: i32, enabled: i32) {
+        with_input((), |input| input.set_enabled(index(action), enabled != 0));
+    }
+
+    /// A negative length uses the control in the file again.
+    fn set_binding_override(asset: u64, map: i32, binding: i32, path: *const u8, length: i32) {
+        // SAFETY: guaranteed by the caller.
+        let path = (length >= 0).then(|| unsafe { text(path, length) });
+        with_input((), |input| {
+            input.set_override(asset, index(map), index(binding), path);
+        });
+    }
+
+    /// The name of a control for the user.
+    fn get_control_name(path: *const u8, length: i32, with_device: i32) -> i32 {
+        // SAFETY: guaranteed by the caller.
+        let path = unsafe { text(path, length) };
+        keep(display_name(&path, with_device != 0).into_bytes())
+    }
+
+    /// The paths of the controls that were used in this frame, one in every line.
+    fn get_used_controls() -> i32 {
+        with_input(-1, |input| keep(input.used_controls().join("\n").into_bytes()))
+    }
+
+    /// The kind of the device that was used last.
+    fn get_last_device() -> i32 {
+        with_input(-1, |input| keep(input.last_used_device().as_bytes().to_vec()))
+    }
+
+    /// Returns the number of gamepads. Writes the state only if there is one with this
+    /// number.
+    fn get_gamepad(number: i32, target: *mut GamepadState) -> i32 {
+        with_input(0, |input| {
+            if let Some(state) = input.gamepads().get(index(number)) {
+                // SAFETY: guaranteed by the caller.
+                unsafe { target.write(*state) };
+            }
+            length(input.gamepads().len())
+        })
+    }
+
+    /// The active objects with a `PlayerInput`.
+    fn get_player_inputs() -> i32 {
+        with_scene(0, |scene| {
+            let world = scene.world_mut();
+            let mut query = world.query::<(&GameObject, &PlayerInput)>();
+            let ids: Vec<_> = query.iter(world).map(|(object, _)| object.id()).collect();
+            keep_ids(ids.into_iter().filter(|id| scene.is_active_in_hierarchy(*id)))
+        })
+    }
+
+    /// JSON with the id of the `asset`, the `map`, and whether it is a `broadcast`.
+    fn get_player_input(id: u64) -> i32 {
+        with_scene(-1, |scene| {
+            let Some(player) = scene.component::<PlayerInput>(ObjectId::from_raw(id)) else {
+                return -1;
+            };
+            let is_broadcast =
+                player.notification_behavior == NotificationBehavior::BroadcastMessages;
+            let player = json!({
+                "asset": player.actions.0,
+                "map": player.default_map,
+                "broadcast": is_broadcast,
+            });
+            keep(player.to_string().into_bytes())
+        })
+    }
+
+    /// The methods that a button, slider or toggle calls, as JSON.
+    fn get_event_calls(id: u64) -> i32 {
+        with_scene(-1, |scene| {
+            let id = ObjectId::from_raw(id);
+            let button = scene.component::<Button>(id).map(|button| &button.on_click);
+            let slider = scene.component::<Slider>(id).map(|slider| &slider.on_value_changed);
+            let toggle = scene.component::<Toggle>(id).map(|toggle| &toggle.on_value_changed);
+            match button.or(slider).or(toggle) {
+                Some(calls) => keep(event_calls(calls).to_string().into_bytes()),
+                None => -1,
+            }
+        })
+    }
+
+    /// The element that the keyboard and gamepads use, or 0.
+    fn get_selected() -> u64 {
+        with_scene(0, |scene| {
+            let state = scene.world().get_resource::<UiState>();
+            state.and_then(UiState::selected).map_or(0, ObjectId::raw)
+        })
+    }
+
+    fn set_selected(id: u64) {
+        with_scene((), |scene| {
+            if let Some(mut state) = scene.world_mut().get_resource_mut::<UiState>() {
+                state.select(optional(id));
+            }
+        });
+    }
+
+    fn is_pointer_over_ui() -> i32 {
+        with_scene(0, |scene| {
+            let state = scene.world().get_resource::<UiState>();
+            i32::from(state.is_some_and(UiState::is_pointer_over))
+        })
+    }
+
+    /// The name of the company for 0, or of the game for 1.
+    fn get_application(part: i32) -> i32 {
+        let name = APPLICATION.with_borrow(|application| match part {
+            0 => application.company.clone(),
+            _ => application.product.clone(),
+        });
+        keep(name.into_bytes())
+    }
+}
+
+fn event_calls(calls: &EventCalls) -> Value {
+    let calls = calls.0.iter().map(|call| {
+        // The kinds are known to `UiDispatcher` in C#.
+        let (kind, argument) = match &call.argument {
+            EventArgument::None => ("none", Value::Null),
+            EventArgument::Value => ("value", Value::Null),
+            EventArgument::Bool(value) => ("bool", json!(value)),
+            EventArgument::Integer(value) => ("integer", json!(value)),
+            EventArgument::Number(value) => ("number", json!(value)),
+            EventArgument::Text(value) => ("text", json!(value)),
+        };
+        json!({
+            "target": call.target.get().map_or(0, ObjectId::raw),
+            "class": call.class,
+            "method": call.method,
+            "kind": kind,
+            "argument": argument,
+        })
+    });
+    calls.collect()
+}
+
+fn sprite_reference(texture: u64, sprite: u64) -> SpriteReference {
+    SpriteReference {
+        texture,
+        // An id that is too large belongs to no sprite.
+        sprite: u32::try_from(sprite).unwrap_or(u32::MAX),
+    }
+}
+
+fn query_options(layers: i32, include_triggers: i32) -> QueryOptions {
+    QueryOptions {
+        layers: layers.cast_unsigned(),
+        include_triggers: include_triggers != 0,
+    }
+}
+
+/// Keeps the hits for `copy_result` and returns how many there are.
+fn keep_hits(hits: &[RayHit]) -> i32 {
+    // SAFETY: the struct has no padding, so all of its bytes are initialized.
+    let bytes = unsafe { slice::from_raw_parts(hits.as_ptr().cast::<u8>(), size_of_val(hits)) };
+    RESULT.set(bytes.to_vec());
+    length(hits.len())
 }
 
 /// The first active object with this name, or path of names.
@@ -538,16 +914,9 @@ fn write_transform(scene: &mut Scene, id: ObjectId, part: i32, values: &[f32]) -
     scene.edit_component(id, |transform: &mut Transform| *transform = local)
 }
 
-/// The product of the rotations of an object and its parents, which uneven scales
-/// do not influence.
 fn world_rotation(scene: &Scene, id: Option<ObjectId>) -> Quat {
-    let mut rotation = Quat::IDENTITY;
-    let mut current = id;
-    while let Some(id) = current {
-        if let Some(transform) = scene.component::<Transform>(id) {
-            rotation = transform.quaternion() * rotation;
-        }
-        current = scene.parent(id);
-    }
-    rotation.normalize()
+    id.and_then(|id| scene.entity(id))
+        .map_or(Quat::IDENTITY, |entity| {
+            Transform::world_rotation(scene.world(), entity)
+        })
 }

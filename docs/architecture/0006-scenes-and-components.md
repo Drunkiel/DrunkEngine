@@ -18,8 +18,8 @@
 ## Undo
 
 Undo stores copies of the whole scene, taken when the user has finished a change.
-No tool has to describe its changes, so none can forget to. The cost grows with
-the size of the scene; replace it with differences when that becomes noticeable.
+Copies share the objects that have not changed, and only those are converted again.
+No tool has to describe its changes, so none can forget to.
 The stored copies keep object ids, so the selection survives.
 
 ## Play mode
@@ -31,7 +31,6 @@ Scripts in C# run in the same frame; see [0008](0008-csharp-scripts.md).
 
 ## Limits
 
-- One object can be selected at a time.
 - Systems written in Rust must not create or remove objects; `Scene` would not know about it.
 - Rotating an object with an unevenly scaled parent can skew it, as in Unity.
 

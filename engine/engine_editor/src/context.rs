@@ -1,12 +1,12 @@
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use egui::{Color32, Rect, Shape, Ui, pos2};
 use engine_core::EngineContext;
 use engine_project::Project;
-use engine_renderer::ViewportFrame;
+use engine_renderer::{RenderStats, ViewportFrame};
 use engine_scene::render::RenderView;
 
-use crate::{SceneEditor, WindowInstanceId, settings::SettingsRegistry};
+use crate::{HostId, SceneEditor, WindowInstanceId, settings::SettingsRegistry};
 
 /// Something that happened in the editor. Sent to every open window.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +44,7 @@ pub(crate) struct Services<'a> {
     pub project: Option<&'a mut Project>,
     pub scene: &'a mut SceneEditor,
     pub viewports: &'a mut Vec<ViewportFrame>,
+    pub render_stats: &'a BTreeMap<HostId, RenderStats>,
 }
 
 impl Services<'_> {
@@ -62,6 +63,7 @@ impl Services<'_> {
             project: self.project.as_deref_mut(),
             scene: self.scene,
             viewports: self.viewports,
+            render_stats: self.render_stats,
             commands,
         }
     }
@@ -76,6 +78,7 @@ pub struct EditorContext<'a> {
     project: Option<&'a mut Project>,
     scene: &'a mut SceneEditor,
     viewports: &'a mut Vec<ViewportFrame>,
+    render_stats: &'a BTreeMap<HostId, RenderStats>,
     commands: &'a mut Vec<EditorCommand>,
 }
 
@@ -96,6 +99,16 @@ impl EditorContext<'_> {
 
     pub fn scene_mut(&mut self) -> &mut SceneEditor {
         self.scene
+    }
+
+    /// What all pictures of scenes in all OS windows contained when they were last drawn.
+    pub fn render_stats(&self) -> RenderStats {
+        let mut sum = RenderStats::default();
+        for stats in self.render_stats.values() {
+            sum.objects += stats.objects;
+            sum.triangles += stats.triangles;
+        }
+        sum
     }
 
     /// Shows a picture of a scene in `rect`. A window can show one per frame.

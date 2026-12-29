@@ -15,7 +15,8 @@ mod renderer;
 mod scene_pass;
 mod surface;
 mod swapchain;
+mod textures;
 
 pub use error::RendererError;
-pub use renderer::{RenderOutcome, Renderer, UiFrame, ViewportFrame};
+pub use renderer::{RenderOutcome, RenderStats, Renderer, UiFrame, ViewportFrame};
 pub use surface::SurfaceTarget;

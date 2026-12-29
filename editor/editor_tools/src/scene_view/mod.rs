@@ -1,25 +1,41 @@
 mod camera;
+mod colliders;
 mod gizmo;
+mod rect_tool;
 
+use crate::shortcuts::object_shortcuts;
 use camera::EditorCamera;
 use egui::{
-    Align2, FontId, Key, Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Ui, vec2,
+    Align2, FontId, Key, Painter, PointerButton, Pos2, Rect, Response, Sense, Shape, Stroke, Ui,
+    vec2,
 };
 use engine_editor::{
     EditorContext, EditorWindow, SceneEditor,
     engine_scene::{
         ObjectId, Scene,
-        components::{Camera, Color, DirectionalLight, MeshRenderer},
-        glam::{Mat4, Vec3, vec3},
-        picking::pick,
-        render::{self, LineVertex, RenderView},
+        assets::SpriteReference,
+        components::{Camera, Color, DirectionalLight, MeshRenderer, Transform},
+        engine_assets::BuiltinSprite,
+        glam::{Mat4, Vec2, Vec3, vec2 as glam_vec2, vec3},
+        picking::{pick, pick_rect},
+        render::{self, LineVertex, RenderView, ViewPoint},
+        sprites::{ScreenCanvases, SpriteRenderer, outlines},
+        templates::ObjectTemplate,
+        ui::{Canvas, RenderMode, is_element},
     },
     theme,
 };
 use gizmo::{Gizmo, Pointer, Tool, ViewInfo};
+use rect_tool::{PointerUse, RectTool};
 
 const BACKGROUND: Color = Color::new(0.18, 0.18, 0.19);
 const ICON_RADIUS: f32 = 11.0;
+
+/// Shorter movements of the pointer are clicks.
+const MIN_RECTANGLE: f32 = 6.0;
+
+/// Outlines of colliders have many lines, and are not readable for more objects.
+const MAX_COLLIDER_OUTLINES: usize = 100;
 
 /// Shows the scene from a camera that the user controls, and lets the user select
 /// and change objects.
@@ -27,6 +43,10 @@ const ICON_RADIUS: f32 = 11.0;
 pub struct SceneView {
     camera: EditorCamera,
     gizmo: Gizmo,
+    /// Instead of the gizmo for elements of user interfaces.
+    rect_tool: RectTool,
+    /// Where the user pressed the button to select with a rectangle.
+    rectangle_start: Option<Pos2>,
 }
 
 impl EditorWindow for SceneView {
@@ -52,6 +72,14 @@ impl EditorWindow for SceneView {
         if ui.button(axes).on_hover_text(tooltip).clicked() {
             self.gizmo.use_local_axes = !self.gizmo.use_local_axes;
         }
+        ui.add_space(8.0);
+        let button = ui.selectable_label(self.camera.is_2d, "2D");
+        if button
+            .on_hover_text("Look along the Z axis without perspective")
+            .clicked()
+        {
+            self.camera.is_2d = !self.camera.is_2d;
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, ctx: &mut EditorContext<'_>) {
@@ -61,8 +89,14 @@ impl EditorWindow for SceneView {
         }
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
         let camera_uses_pointer = self.camera.control(ui, &response);
-        if ctx.is_focused() && !ui.ctx().text_edit_focused() {
-            self.read_keys(ui, ctx.scene_mut());
+        if !ui.ctx().text_edit_focused() {
+            if ctx.is_focused() {
+                self.read_keys(ui, ctx.scene_mut());
+            }
+            // Also without a click first, which would change the selection.
+            if ctx.is_focused() || response.contains_pointer() {
+                self.frame_selection(ui, ctx.scene());
+            }
         }
 
         let info = ViewInfo {
@@ -72,15 +106,18 @@ impl EditorWindow for SceneView {
             camera_position: self.camera.position(),
             units_per_point: self.camera.units_per_point(1.0, rect),
         };
+        self.drop_sprite(&response, &info, ctx.scene_mut());
         let editor = ctx.scene_mut();
+        let screen = editor.screen_size();
         // Behind the picture until it is known, so that the handles use the pointer
         // before the scene is drawn with its new positions.
         let picture = ui.painter().add(Shape::Noop);
         let painter = ui.painter_at(rect);
         let icons = paint_icons(&painter, &info, editor);
 
-        let mut gizmo_uses_pointer = false;
-        if let Some(selection) = editor.selection() {
+        let mut pointer_use = PointerUse::default();
+        if let Some(active) = editor.selection() {
+            let objects = editor.selected_roots();
             let pointer = ui.input(|i| Pointer {
                 position: i.pointer.interact_pos(),
                 pressed: i.pointer.primary_pressed()
@@ -89,37 +126,94 @@ impl EditorWindow for SceneView {
                 down: i.pointer.primary_down(),
                 snap: i.modifiers.command,
             });
-            gizmo_uses_pointer =
-                self.gizmo
-                    .show(&painter, &info, editor.scene_mut(), selection, &pointer);
+            if is_element(editor.scene(), active) {
+                if self.gizmo.tool != Tool::View {
+                    pointer_use = self.rect_tool.show(
+                        ui,
+                        &painter,
+                        &info,
+                        editor.scene_mut(),
+                        &objects,
+                        active,
+                        screen,
+                        &pointer,
+                    );
+                }
+            } else if !is_screen_canvas(editor.scene(), active) {
+                let is_used = self.gizmo.show(
+                    &painter,
+                    &info,
+                    editor.scene_mut(),
+                    &objects,
+                    active,
+                    &pointer,
+                );
+                pointer_use = PointerUse {
+                    drag: is_used,
+                    click: is_used,
+                };
+            }
         }
         if response.clicked_by(PointerButton::Primary)
             && !camera_uses_pointer
-            && !gizmo_uses_pointer
+            && !pointer_use.click
             && let Some(pointer) = response.interact_pointer_pos()
         {
             let icon = icons
                 .iter()
                 .find(|(_, center)| center.distance(pointer) < ICON_RADIUS)
                 .map(|(id, _)| *id);
-            let object = icon.or_else(|| pick(editor.scene(), info.ray(pointer)));
-            editor.select(object);
+            let object = icon.or_else(|| pick(editor.scene(), info.ray(pointer), screen));
+            match object {
+                Some(object) if adds_to_selection(ui) => editor.toggle_selection(object),
+                None if adds_to_selection(ui) => {}
+                _ => editor.select(object),
+            }
         }
-        paint_axes(&painter, rect, &self.camera);
+        let can_start = response.contains_pointer() && !camera_uses_pointer && !pointer_use.drag;
+        self.select_with_rectangle(ui, &info, editor, &icons, can_start);
+        if !self.camera.is_2d {
+            paint_axes(&painter, rect, &self.camera);
+        }
 
-        let (meshes, light) = render::collect(editor.scene());
+        let contents = render::collect(
+            editor.scene(),
+            ViewPoint {
+                view: info.view,
+                projection: info.projection,
+                size: {
+                    let size = rect.size() * ui.ctx().pixels_per_point();
+                    glam_vec2(size.x, size.y)
+                },
+            },
+            ScreenCanvases::InWorld(screen),
+        );
         let mut lines = Vec::new();
         add_grid(&mut lines, &self.camera);
-        if let Some(selection) = editor.selection() {
-            add_selection(&mut lines, editor.scene(), selection);
+        let background_lines = lines.len();
+        let selected = editor.selected();
+        let canvases = canvases(editor.scene());
+        for (_, corners) in outlines(editor.scene(), &canvases, screen) {
+            add_loop(&mut lines, corners, [0.6, 0.6, 0.6, 0.6]);
+        }
+        for (_, corners) in outlines(editor.scene(), &selected, screen) {
+            add_loop(&mut lines, corners, outline_color());
+        }
+        for id in &selected {
+            add_selection(&mut lines, editor.scene(), *id);
+        }
+        for id in selected.iter().rev().take(MAX_COLLIDER_OUTLINES) {
+            colliders::add_physics(&mut lines, editor.scene(), *id);
         }
         let view = RenderView {
             view: info.view,
             projection: info.projection,
             background: BACKGROUND,
-            light,
-            meshes,
+            light: contents.light,
+            meshes: contents.meshes,
+            sprites: contents.sprites,
             lines,
+            background_lines,
         };
         let shape = ctx.scene_shape(ui, rect, view);
         ui.painter().set(picture, shape);
@@ -128,6 +222,7 @@ impl EditorWindow for SceneView {
 
 impl SceneView {
     fn read_keys(&mut self, ui: &Ui, scene: &mut SceneEditor) {
+        object_shortcuts(ui, scene);
         // The same keys move the camera while the right button is held.
         if ui.input(|i| i.pointer.secondary_down() || i.modifiers.any()) {
             return;
@@ -143,32 +238,158 @@ impl SceneView {
                 self.gizmo.tool = tool;
             }
         }
-        if pressed(Key::Delete) {
-            scene.delete_selection();
-        }
-        if pressed(Key::F)
-            && let Some(selection) = scene.selection()
+    }
+
+    fn frame_selection(&mut self, ui: &Ui, scene: &SceneEditor) {
+        let is_pressed = ui
+            .input(|i| i.key_pressed(Key::F) && !i.modifiers.any() && !i.pointer.secondary_down());
+        if is_pressed
+            && let Some((center, radius)) =
+                bounds(scene.scene(), &scene.selected(), scene.screen_size())
         {
-            let matrix = scene.scene().world_matrix(selection);
-            let radius =
-                scene
-                    .scene()
-                    .component::<MeshRenderer>(selection)
-                    .map_or(1.0, |renderer| {
-                        let (min, max) = renderer.mesh.data().bounds();
-                        matrix.transform_vector3(max - min).length() / 2.0
-                    });
-            self.camera
-                .frame(matrix.transform_point3(Vec3::ZERO), radius);
+            self.camera.frame(center, radius);
         }
     }
+
+    /// Creates an object for a sprite that is dragged here from the Project window.
+    fn drop_sprite(&self, response: &Response, info: &ViewInfo, editor: &mut SceneEditor) {
+        let Some(sprite) = response.dnd_release_payload::<SpriteReference>() else {
+            return;
+        };
+        let Some(pointer) = response.ctx.input(|input| input.pointer.latest_pos()) else {
+            return;
+        };
+        let ray = info.ray(pointer);
+        // At the distance of the pivot, facing the camera.
+        let pivot = self.camera.pivot();
+        let plane = if self.camera.is_2d { Vec3::ZERO } else { pivot };
+        let normal = self.camera.rotation() * Vec3::Z;
+        let position = ray.hit_plane(plane, normal).map_or(pivot, |d| ray.at(d));
+        let name = sprite
+            .get(editor.assets())
+            .map_or_else(|| "Sprite".to_owned(), |sprite| sprite.name.to_owned());
+        let id = editor.create(ObjectTemplate::Sprite(BuiltinSprite::Square), None);
+        let scene = editor.scene_mut();
+        scene.set_name(id, &name);
+        scene.edit_component(id, |renderer: &mut SpriteRenderer| {
+            renderer.sprite = *sprite
+        });
+        scene.edit_component(id, |transform: &mut Transform| {
+            // Without the noise of the calculation.
+            transform.position = (position * 100.0).round() / 100.0;
+        });
+    }
+
+    /// Selects what is in a rectangle that the user draws.
+    fn select_with_rectangle(
+        &mut self,
+        ui: &Ui,
+        info: &ViewInfo,
+        editor: &mut SceneEditor,
+        icons: &[(ObjectId, Pos2)],
+        can_start: bool,
+    ) {
+        let (position, pressed, down) = ui.input(|i| {
+            let pointer = &i.pointer;
+            (
+                pointer.interact_pos(),
+                pointer.primary_pressed(),
+                pointer.primary_down(),
+            )
+        });
+        if pressed && can_start {
+            self.rectangle_start = position;
+        }
+        let (Some(start), Some(position)) = (self.rectangle_start, position) else {
+            return;
+        };
+        let selection = Rect::from_two_pos(start, position).intersect(info.rect);
+        let is_click = start.distance(position) < MIN_RECTANGLE;
+        if down {
+            if !is_click {
+                let painter = ui.painter_at(info.rect);
+                painter.rect_filled(selection, 0.0, theme::HIGHLIGHT.gamma_multiply(0.25));
+                let stroke = Stroke::new(1.0, theme::HIGHLIGHT);
+                painter.rect_stroke(selection, 0.0, stroke, egui::StrokeKind::Inside);
+            }
+            return;
+        }
+        self.rectangle_start = None;
+        if is_click || !selection.is_positive() {
+            return;
+        }
+        let corner = |corner: Pos2| {
+            let position = (corner - info.rect.min) / info.rect.size();
+            glam_vec2(position.x, position.y)
+        };
+        let view_projection = info.projection * info.view;
+        let mut objects = pick_rect(
+            editor.scene(),
+            view_projection,
+            corner(selection.min),
+            corner(selection.max),
+            editor.screen_size(),
+        );
+        let in_rectangle = icons
+            .iter()
+            .filter(|(_, center)| selection.contains(*center));
+        objects.extend(in_rectangle.map(|(id, _)| *id));
+        if !adds_to_selection(ui) {
+            editor.select(None);
+        }
+        editor.select_more(objects);
+    }
+}
+
+fn adds_to_selection(ui: &Ui) -> bool {
+    ui.input(|i| i.modifiers.command || i.modifiers.shift)
+}
+
+fn canvases(scene: &Scene) -> Vec<ObjectId> {
+    let mut result = Vec::new();
+    scene.visit_active(|entity, _| {
+        if scene.world().get::<Canvas>(entity).is_some() {
+            result.extend(scene.id_of(entity));
+        }
+    });
+    result
+}
+
+/// Canvases on the screen cannot be moved.
+fn is_screen_canvas(scene: &Scene, id: ObjectId) -> bool {
+    scene
+        .component::<Canvas>(id)
+        .is_some_and(|canvas| canvas.render_mode == RenderMode::ScreenSpace)
+}
+
+/// The center and radius of a sphere around objects.
+fn bounds(scene: &Scene, objects: &[ObjectId], screen: Vec2) -> Option<(Vec3, f32)> {
+    let flat = outlines(scene, objects, screen);
+    let sphere = |id: &ObjectId| {
+        if let Some((_, [a, _, b, _])) = flat.iter().find(|(flat, _)| flat == id) {
+            return ((*a + *b) / 2.0, a.distance(*b) / 2.0);
+        }
+        let matrix = scene.world_matrix(*id);
+        match scene.component::<MeshRenderer>(*id) {
+            Some(renderer) => renderer.mesh.bounding_sphere(matrix),
+            None => (matrix.w_axis.truncate(), 1.0),
+        }
+    };
+    if let [object] = objects {
+        return Some(sphere(object));
+    }
+    let (min, max) = objects
+        .iter()
+        .map(sphere)
+        .map(|(center, radius)| (center - radius, center + radius))
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))?;
+    Some(((min + max) / 2.0, (max - min).length() / 2.0))
 }
 
 /// Draws icons for objects that have no mesh, and returns where they are.
 fn paint_icons(painter: &Painter, info: &ViewInfo, editor: &SceneEditor) -> Vec<(ObjectId, Pos2)> {
     let scene = editor.scene();
     let world = scene.world();
-    let selection = editor.selection();
     let mut icons = Vec::new();
     scene.visit_active(|entity, matrix| {
         let is_camera = world.get::<Camera>(entity).is_some();
@@ -180,7 +401,7 @@ fn paint_icons(painter: &Painter, info: &ViewInfo, editor: &SceneEditor) -> Vec<
         let (Some(id), Some(center)) = (scene.id_of(entity), info.project(position)) else {
             return;
         };
-        let color = if selection == Some(id) {
+        let color = if editor.is_selected(id) {
             theme::SELECTION_OUTLINE
         } else {
             theme::TEXT_STRONG
@@ -235,7 +456,7 @@ fn paint_axes(painter: &Painter, rect: Rect, camera: &EditorCamera) {
     }
 }
 
-/// A grid on the ground around the point the camera looks at. Its cells become
+/// A grid around the point the camera looks at. Its cells become
 /// larger as the camera moves away.
 fn add_grid(lines: &mut Vec<LineVertex>, camera: &EditorCamera) {
     const HALF_COUNT: i32 = 60;
@@ -243,9 +464,18 @@ fn add_grid(lines: &mut Vec<LineVertex>, camera: &EditorCamera) {
         .powf((camera.distance() / 8.0).log10().floor())
         .max(0.01);
     let extent = step * HALF_COUNT as f32;
+    // On the ground, or upright in 2D.
+    let is_2d = camera.is_2d;
     let pivot = camera.pivot();
     let snap = |value: f32| (value / step).round();
-    let (center_x, center_z) = (snap(pivot.x), snap(pivot.z));
+    let (center_x, center_z) = (snap(pivot.x), snap(if is_2d { pivot.y } else { pivot.z }));
+    let place = |x: f32, z: f32| {
+        if is_2d {
+            vec3(x, z, 0.0)
+        } else {
+            vec3(x, 0.0, z)
+        }
+    };
     for i in -HALF_COUNT..=HALF_COUNT {
         let offset = i as f32;
         let fade = 1.0 - (offset / HALF_COUNT as f32).abs();
@@ -254,7 +484,7 @@ fn add_grid(lines: &mut Vec<LineVertex>, camera: &EditorCamera) {
             let color = if cell == 0.0 {
                 // The axes of the world.
                 let color = if along_z {
-                    theme::AXIS_Z
+                    if is_2d { theme::AXIS_Y } else { theme::AXIS_Z }
                 } else {
                     theme::AXIS_X
                 };
@@ -271,9 +501,9 @@ fn add_grid(lines: &mut Vec<LineVertex>, camera: &EditorCamera) {
             };
             let vertex = |distance: f32, alpha: f32| LineVertex {
                 position: if along_z {
-                    vec3(cell * step, 0.0, center_z * step + distance)
+                    place(cell * step, center_z * step + distance)
                 } else {
-                    vec3(center_x * step + distance, 0.0, cell * step)
+                    place(center_x * step + distance, cell * step)
                 },
                 color: [color[0], color[1], color[2], alpha],
             };
@@ -290,11 +520,7 @@ fn add_grid(lines: &mut Vec<LineVertex>, camera: &EditorCamera) {
 fn add_selection(lines: &mut Vec<LineVertex>, scene: &Scene, id: ObjectId) {
     let matrix = scene.world_matrix(id);
     if let Some(renderer) = scene.component::<MeshRenderer>(id) {
-        let (min, max) = renderer.mesh.data().bounds();
-        let corners = box_corners().map(|corner| {
-            matrix.transform_point3(min + (max - min) * (corner * 0.5 + Vec3::splat(0.5)))
-        });
-        add_box(lines, corners);
+        add_box(lines, renderer.mesh.bounding_box(matrix));
     }
     if let Some(camera) = scene.component::<Camera>(id) {
         // The shape of the window is not known here.
@@ -316,16 +542,27 @@ fn box_corners() -> [Vec3; 8] {
     })
 }
 
-fn add_box(lines: &mut Vec<LineVertex>, corners: [Vec3; 8]) {
+fn outline_color() -> [f32; 4] {
     let color = theme::SELECTION_OUTLINE;
     let [r, g, b] = [color.r(), color.g(), color.b()].map(|c| f32::from(c) / 255.0);
+    [r, g, b, 1.0]
+}
+
+fn add_loop(lines: &mut Vec<LineVertex>, corners: [Vec3; 4], color: [f32; 4]) {
+    for (index, corner) in corners.iter().enumerate() {
+        let ends = [*corner, corners[(index + 1) % 4]];
+        lines.extend(ends.map(|position| LineVertex { position, color }));
+    }
+}
+
+fn add_box(lines: &mut Vec<LineVertex>, corners: [Vec3; 8]) {
+    let color = outline_color();
     for i in 0..8 {
         for bit in [1, 2, 4] {
             if i & bit == 0 {
-                lines.extend([corners[i], corners[i | bit]].map(|position| LineVertex {
-                    position,
-                    color: [r, g, b, 1.0],
-                }));
+                lines.extend(
+                    [corners[i], corners[i | bit]].map(|position| LineVertex { position, color }),
+                );
             }
         }
     }

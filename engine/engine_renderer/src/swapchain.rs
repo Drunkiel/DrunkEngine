@@ -110,6 +110,7 @@ impl Swapchain {
         render_pass: Rc<RenderPass>,
         format: vk::SurfaceFormatKHR,
         window_size: [u32; 2],
+        vertical_sync: bool,
         old: Option<&Self>,
     ) -> Result<Option<Self>, RendererError> {
         // SAFETY: the device was selected for this surface.
@@ -137,7 +138,7 @@ impl Swapchain {
             .composite_alpha(choose_composite_alpha(
                 capabilities.supported_composite_alpha,
             ))
-            .present_mode(choose_present_mode(&device, &surface)?)
+            .present_mode(choose_present_mode(&device, &surface, vertical_sync)?)
             .clipped(true)
             .old_swapchain(old.map_or(vk::SwapchainKHR::null(), |s| s.raw));
         // SAFETY: all values come from the capabilities queried above.
@@ -227,13 +228,17 @@ impl Drop for Swapchain {
 fn choose_present_mode(
     device: &Device,
     surface: &Surface,
+    vertical_sync: bool,
 ) -> Result<vk::PresentModeKHR, RendererError> {
-    // Vertical sync; the only mode every driver has to support.
-    if !surface.is_wayland {
-        return Ok(vk::PresentModeKHR::FIFO);
-    }
-    // MAILBOX does not tear either and never blocks. The compositor already
-    // limits how often a window is asked to redraw.
+    let preferred: &[_] = match (vertical_sync, surface.is_wayland) {
+        // MAILBOX does not wait for the screen either, but has to make copies on some
+        // systems.
+        (false, _) => &[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX],
+        // MAILBOX does not tear and never blocks. The compositor already limits how
+        // often a window is asked to redraw.
+        (true, true) => &[vk::PresentModeKHR::MAILBOX],
+        (true, false) => &[],
+    };
     // SAFETY: the device can draw to this surface.
     let modes = unsafe {
         surface
@@ -241,11 +246,9 @@ fn choose_present_mode(
             .get_physical_device_surface_present_modes(device.physical, surface.raw)
     }
     .context("query present modes")?;
-    Ok(if modes.contains(&vk::PresentModeKHR::MAILBOX) {
-        vk::PresentModeKHR::MAILBOX
-    } else {
-        vk::PresentModeKHR::FIFO
-    })
+    // FIFO waits for the screen and is the only mode that every driver has to support.
+    let mode = preferred.iter().find(|mode| modes.contains(mode));
+    Ok(mode.copied().unwrap_or(vk::PresentModeKHR::FIFO))
 }
 
 fn choose_extent(

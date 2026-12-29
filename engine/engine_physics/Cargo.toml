@@ -1,0 +1,17 @@
+[package]
+name = "engine_physics"
+description = "Simulates the physics components of a scene with Rapier."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bevy_ecs.workspace = true
+engine_project.workspace = true
+engine_scene.workspace = true
+log.workspace = true
+rapier3d.workspace = true

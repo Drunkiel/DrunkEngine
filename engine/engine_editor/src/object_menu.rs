@@ -1,5 +1,9 @@
 use egui::Ui;
-use engine_scene::{mesh::PrimitiveMesh, templates::ObjectTemplate};
+use engine_scene::{
+    engine_assets::BuiltinSprite,
+    mesh::PrimitiveMesh,
+    templates::{ObjectTemplate, UiTemplate},
+};
 
 use crate::theme;
 
@@ -19,6 +23,20 @@ pub fn object_menu(ui: &mut Ui) -> Option<ObjectTemplate> {
         theme::style_menu(ui);
         for mesh in PrimitiveMesh::ALL {
             let template = ObjectTemplate::Mesh(mesh);
+            item(ui, template.name(), template);
+        }
+    });
+    ui.menu_button("2D Object", |ui| {
+        theme::style_menu(ui);
+        for sprite in BuiltinSprite::ALL_SHAPES {
+            let template = ObjectTemplate::Sprite(sprite);
+            item(ui, template.name(), template);
+        }
+    });
+    ui.menu_button("UI", |ui| {
+        theme::style_menu(ui);
+        for element in UiTemplate::ALL {
+            let template = ObjectTemplate::Ui(element);
             item(ui, template.name(), template);
         }
     });

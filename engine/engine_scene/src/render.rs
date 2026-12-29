@@ -1,13 +1,15 @@
 //! What a view of a scene looks like, as plain data for the renderer.
 
-use bevy_ecs::entity::Entity;
+use bevy_ecs::{entity::Entity, hierarchy::ChildOf, world::World};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 
 use crate::{
     Scene,
     components::{Camera, Color, DirectionalLight, MeshRenderer},
     mesh::PrimitiveMesh,
+    sprites::{ScreenCanvases, SpriteCollector, SpriteGeometry, SpriteRenderer},
+    ui::Canvas,
 };
 
 /// Everything needed to draw one picture.
@@ -20,8 +22,12 @@ pub struct RenderView {
     pub background: Color,
     pub light: RenderLight,
     pub meshes: Vec<MeshInstance>,
+    /// Sprites and user interfaces, in front of the meshes behind them.
+    pub sprites: SpriteGeometry,
     /// Pairs of points, each pair being one line.
     pub lines: Vec<LineVertex>,
+    /// This many of the points at the start of `lines` belong to lines behind sprites.
+    pub background_lines: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,15 +55,62 @@ pub struct RenderLight {
     pub ambient: Vec3,
 }
 
+/// The part of the world that a view shows.
+pub struct Frustum([Vec4; 6]);
+
+impl Frustum {
+    pub fn new(view_projection: Mat4) -> Self {
+        let [x, y, z, w] = [0, 1, 2, 3].map(|row| view_projection.row(row));
+        let planes = [w + x, w - x, w + y, w - y, z, w - z];
+        Self(planes.map(|plane| plane / plane.truncate().length().max(f32::MIN_POSITIVE)))
+    }
+
+    /// `false` only if no part of the sphere can be seen.
+    pub fn contains_sphere(&self, center: Vec3, radius: f32) -> bool {
+        self.0
+            .iter()
+            .all(|plane| plane.dot(center.extend(1.0)) >= -radius)
+    }
+}
+
 const AMBIENT: Vec3 = Vec3::new(0.09, 0.1, 0.12);
 
-/// Collects the visible meshes and the light of a scene.
-pub fn collect(scene: &Scene) -> (Vec<MeshInstance>, RenderLight) {
+/// What is visible in a scene.
+pub struct SceneContents {
+    pub meshes: Vec<MeshInstance>,
+    pub light: RenderLight,
+    pub sprites: SpriteGeometry,
+}
+
+/// From where a scene is seen.
+#[derive(Clone, Copy, Debug)]
+pub struct ViewPoint {
+    pub view: Mat4,
+    pub projection: Mat4,
+    /// The size of the picture in pixels.
+    pub size: Vec2,
+}
+
+/// Collects the active objects of a scene that are visible from a point.
+pub fn collect(scene: &Scene, from: ViewPoint, canvases: ScreenCanvases) -> SceneContents {
     let world = scene.world();
     let mut meshes = Vec::new();
     let mut light = None;
+    let mut sprites = SpriteCollector::new(world, from);
     scene.visit_active(|entity, matrix| {
-        if let Some(renderer) = world.get::<MeshRenderer>(entity) {
+        // Faster than looking for the entity again for every component.
+        let Ok(object) = world.get_entity(entity) else {
+            return;
+        };
+        if let Some(renderer) = object.get::<SpriteRenderer>() {
+            sprites.add_sprite(renderer, matrix);
+        }
+        if let Some(canvas) = object.get::<Canvas>()
+            && !is_below_canvas(world, entity)
+        {
+            sprites.add_canvas(entity, canvas, matrix);
+        }
+        if let Some(renderer) = object.get::<MeshRenderer>() {
             meshes.push(MeshInstance {
                 mesh: renderer.mesh,
                 transform: matrix,
@@ -65,7 +118,7 @@ pub fn collect(scene: &Scene) -> (Vec<MeshInstance>, RenderLight) {
             });
         }
         if light.is_none()
-            && let Some(component) = world.get::<DirectionalLight>(entity)
+            && let Some(component) = object.get::<DirectionalLight>()
         {
             light = Some(RenderLight {
                 direction: forward(matrix),
@@ -79,11 +132,23 @@ pub fn collect(scene: &Scene) -> (Vec<MeshInstance>, RenderLight) {
         color: Vec3::ZERO,
         ambient: AMBIENT,
     });
-    (meshes, light)
+    SceneContents {
+        meshes,
+        light,
+        sprites: sprites.finish(scene, canvases),
+    }
 }
 
-/// The view of the camera used by the game, or `None` if there is no active one.
-pub fn game_view(scene: &Scene, aspect_ratio: f32) -> Option<RenderView> {
+/// Canvases below others are drawn as a part of them.
+pub(crate) fn is_below_canvas(world: &World, entity: Entity) -> bool {
+    let parent = |entity: &Entity| world.get::<ChildOf>(*entity).map(ChildOf::parent);
+    std::iter::successors(parent(&entity), parent)
+        .any(|entity| world.get::<Canvas>(entity).is_some())
+}
+
+/// From where the game is seen, with the camera, or `None` if there is no active one.
+/// `screen` is the size of the picture in pixels.
+pub fn game_camera(scene: &Scene, screen: Vec2) -> Option<(&Camera, ViewPoint)> {
     let world = scene.world();
     let mut best: Option<(&Camera, Mat4)> = None;
     scene.visit_active(|entity: Entity, matrix| {
@@ -94,14 +159,28 @@ pub fn game_view(scene: &Scene, aspect_ratio: f32) -> Option<RenderView> {
         }
     });
     let (camera, matrix) = best?;
-    let (meshes, light) = collect(scene);
-    Some(RenderView {
+    let point = ViewPoint {
         view: view_matrix(matrix),
-        projection: camera.projection(aspect_ratio),
+        projection: camera.projection(screen.x / screen.y.max(1.0)),
+        size: screen,
+    };
+    Some((camera, point))
+}
+
+/// The view of the camera used by the game, or `None` if there is no active one.
+/// `screen` is the size of the picture in pixels.
+pub fn game_view(scene: &Scene, screen: Vec2) -> Option<RenderView> {
+    let (camera, point) = game_camera(scene, screen)?;
+    let contents = collect(scene, point, ScreenCanvases::Overlay(screen));
+    Some(RenderView {
+        view: point.view,
+        projection: point.projection,
         background: camera.background,
-        light,
-        meshes,
+        light: contents.light,
+        meshes: contents.meshes,
+        sprites: contents.sprites,
         lines: Vec::new(),
+        background_lines: 0,
     })
 }
 
@@ -114,4 +193,33 @@ fn view_matrix(camera: Mat4) -> Mat4 {
 /// The Z axis of a matrix, or the Z axis of the world if it has no length.
 fn forward(matrix: Mat4) -> Vec3 {
     matrix.transform_vector3(Vec3::Z).normalize_or(Vec3::Z)
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::vec3;
+
+    use super::*;
+
+    #[test]
+    fn frustum_contains_what_the_camera_sees() {
+        let projection = Camera::default().projection(1.0);
+        // Looks along Z from the origin, with a vertical angle of 60 degrees.
+        let frustum = Frustum::new(projection);
+        for (center, radius, expected) in [
+            (vec3(0.0, 0.0, 10.0), 0.5, true),
+            (vec3(0.0, 0.0, -10.0), 0.5, false),
+            (vec3(0.0, 5.0, 10.0), 0.5, true),
+            (vec3(0.0, 7.0, 10.0), 0.5, false),
+            (vec3(0.0, 7.0, 10.0), 2.0, true),
+            (vec3(-20.0, 0.0, 10.0), 1.0, false),
+            (vec3(0.0, 0.0, 1100.0), 1.0, false),
+        ] {
+            assert_eq!(
+                frustum.contains_sphere(center, radius),
+                expected,
+                "{center}"
+            );
+        }
+    }
 }

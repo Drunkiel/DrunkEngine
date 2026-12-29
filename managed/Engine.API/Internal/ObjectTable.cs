@@ -33,6 +33,7 @@ internal static class ObjectTable
         if (objects.Remove(id, out GameObject? gameObject))
         {
             gameObject.MarkDestroyed();
+            UiDispatcher.Remove(id);
         }
     }
 
@@ -43,7 +44,17 @@ internal static class ObjectTable
     {
         if (type.IsSubclassOf(typeof(NativeComponent)))
         {
-            return Native.FindWithComponent(ComponentTypes.IndexOf(type), includeInactive);
+            Type[] types = ComponentTypes.Matching(type);
+            if (types.Length == 1)
+            {
+                return Native.FindWithComponent(ComponentTypes.IndexOf(types[0]), includeInactive);
+            }
+            var found = new HashSet<ulong>();
+            foreach (Type match in types)
+            {
+                found.UnionWith(Native.FindWithComponent(ComponentTypes.IndexOf(match), includeInactive));
+            }
+            return found;
         }
         ulong[] ids = typeof(MonoBehaviour).IsAssignableFrom(type) || type.IsInterface
             ? Native.GetScriptObjects()

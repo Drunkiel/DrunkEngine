@@ -1,0 +1,15 @@
+[package]
+name = "engine_input"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+engine_project.workspace = true
+gilrs.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

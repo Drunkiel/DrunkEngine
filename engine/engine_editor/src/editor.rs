@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, mem,
     path::{Path, PathBuf},
     sync::Arc,
@@ -11,8 +11,8 @@ use egui::{
     containers::menu::MenuBar, vec2,
 };
 use engine_core::EngineContext;
-use engine_project::{Project, ProjectError, assets};
-use engine_renderer::ViewportFrame;
+use engine_project::{Project, ProjectError, assets, sections::TagsAndLayers};
+use engine_renderer::{RenderStats, ViewportFrame};
 use engine_scene::{ComponentRegistry, bevy_ecs::schedule::Schedule, templates::ObjectTemplate};
 use engine_scripting::ScriptStatus;
 
@@ -35,6 +35,10 @@ const SAVE_DELAY: Duration = Duration::from_millis(500);
 /// How often to look for changed scripts.
 const SCRIPT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Another OS window advances the game if the responsible one has not been drawn for
+/// this long, for example because it is minimized.
+const HOST_TIMEOUT: Duration = Duration::from_millis(250);
+
 const EDIT_MENU: &str = "Edit";
 const SCENES_FOLDER: &str = "Scenes";
 const FIRST_SCENE: &str = "Main";
@@ -44,6 +48,10 @@ const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z)
 const REDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
 const REDO_ALTERNATIVE: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
+// The next three work in the windows that show objects, see `object_shortcuts`.
+const COPY: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::C);
+const PASTE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::V);
+const SELECT_ALL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::A);
 const DUPLICATE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::D);
 const PLAY: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::P);
 const PAUSE: KeyboardShortcut =
@@ -63,6 +71,9 @@ pub struct Editor {
     viewports: Vec<ViewportFrame>,
     /// Hosts in which the user is dragging or typing.
     busy_hosts: BTreeSet<HostId>,
+    /// The OS window that advances the running game, and when it last did.
+    game_host: Option<(HostId, Instant)>,
+    render_stats: BTreeMap<HostId, RenderStats>,
     dialog: Option<ProjectDialog>,
     /// Waits for the user to decide what happens to unsaved changes.
     unconfirmed: Option<SceneChange>,
@@ -83,8 +94,11 @@ enum MenuAction {
     Save,
     Undo,
     Redo,
+    Copy,
+    Paste,
     Duplicate,
     Delete,
+    SelectAll,
     Create(ObjectTemplate),
     Play,
     Pause,
@@ -116,13 +130,15 @@ impl Editor {
         Self {
             registry: WindowRegistry::default(),
             settings: SettingsRegistry::default(),
-            components: ComponentRegistry::with_engine_components(),
+            components: engine_components(),
             schedule: Schedule::default(),
             windows: WindowManager::default(),
             project: None,
             scene: SceneEditor::new(Arc::default(), Schedule::default()),
             viewports: Vec::new(),
             busy_hosts: BTreeSet::new(),
+            game_host: None,
+            render_stats: BTreeMap::new(),
             dialog: None,
             unconfirmed: None,
             preferences,
@@ -180,11 +196,9 @@ impl Editor {
         if host == HostId::MAIN {
             self.poll_scripts(ui, engine);
         }
-        if self.scene.play_state() == PlayState::Playing {
-            self.scene.settings = self.game_settings();
-            self.scene.update(Instant::now());
-            ui.ctx().request_repaint();
-        }
+        let settings = self.game_settings();
+        self.scene.set_settings(settings);
+        self.run_game(host, ui);
 
         if host == HostId::MAIN {
             Panel::top("editor_menu")
@@ -221,6 +235,39 @@ impl Editor {
         self.save_after_delay(ui);
     }
 
+    /// Advances a running game. Every OS window draws on its own, but only one of them
+    /// may do this. Otherwise the game would run several times as often as it is shown.
+    fn run_game(&mut self, host: HostId, ui: &Ui) {
+        if self.scene.play_state() != PlayState::Playing {
+            self.game_host = None;
+            return;
+        }
+        let now = Instant::now();
+        let is_responsible = match self.game_host {
+            Some((responsible, last)) => {
+                responsible == host || now.duration_since(last) > HOST_TIMEOUT
+            }
+            None => true,
+        };
+        // egui may repeat a frame, for example when a window opens.
+        if is_responsible && ui.ctx().current_pass_index() == 0 {
+            self.game_host = Some((host, now));
+            self.scene.update(now);
+        }
+        ui.ctx()
+            .request_repaint_after(self.scene.time_to_update(Instant::now()));
+    }
+
+    /// Whether the frames of all OS windows should wait for the screen.
+    pub fn uses_vertical_sync(&self) -> bool {
+        self.scene.uses_vertical_sync()
+    }
+
+    /// Call after a frame was drawn, with the amount of work in its scenes.
+    pub fn set_render_stats(&mut self, host: HostId, stats: RenderStats) {
+        self.render_stats.insert(host, stats);
+    }
+
     /// The pictures of scenes that the last frame needs.
     pub fn take_viewports(&mut self) -> Vec<ViewportFrame> {
         mem::take(&mut self.viewports)
@@ -253,6 +300,7 @@ impl Editor {
         let (windows, mut services) = self.windows_and_services(engine);
         windows.close_host(host, &mut services);
         self.busy_hosts.remove(&host);
+        self.render_stats.remove(&host);
     }
 
     /// Exits, unless the user first has to decide about unsaved changes.
@@ -296,7 +344,8 @@ impl Editor {
         log::info!("opened project {}", project.root().display());
         self.preferences.add_recent(project.root());
         let last_scene = self.preferences.last_scenes.get(project.root()).cloned();
-        self.scene.open_project(project.root());
+        self.scene
+            .open_project(project.root(), project.assets_folder());
         self.project = Some(project);
         self.open_first_scene(last_scene);
     }
@@ -429,11 +478,22 @@ impl Editor {
 
     fn game_settings(&mut self) -> GameSettings {
         let Some(project) = &mut self.project else {
-            return GameSettings::default();
+            let layers = TagsAndLayers::default();
+            return GameSettings {
+                layers: layers.layers,
+                sorting_layers: layers.sorting_layers,
+                ..Default::default()
+            };
         };
+        let layers: TagsAndLayers = project.settings.get().unwrap_or_default();
         GameSettings {
+            player: project.settings.get().unwrap_or_default(),
             time: project.settings.get().unwrap_or_default(),
             input: project.settings.get().unwrap_or_default(),
+            physics: project.settings.get().unwrap_or_default(),
+            graphics: project.settings.get().unwrap_or_default(),
+            layers: layers.layers,
+            sorting_layers: layers.sorting_layers,
         }
     }
 
@@ -444,6 +504,7 @@ impl Editor {
         }
         let was_stopped = self.scene.play_state() == PlayState::Stopped;
         self.scene.poll_scripts(Instant::now());
+        self.scene.poll_assets(Instant::now());
         self.show_windows_on_play(was_stopped, engine);
         // Without input the editor does not draw, and would not notice changes.
         let interval = match self.scene.scripting().status() {
@@ -492,6 +553,7 @@ impl Editor {
             project: self.project.as_mut(),
             scene: &mut self.scene,
             viewports: &mut self.viewports,
+            render_stats: &self.render_stats,
         };
         (&mut self.windows, services)
     }
@@ -515,6 +577,14 @@ impl Editor {
             }
             MenuAction::Undo => self.scene.undo(),
             MenuAction::Redo => self.scene.redo(),
+            MenuAction::Copy => {
+                self.scene.copy_selection();
+            }
+            MenuAction::Paste => self.scene.paste(),
+            MenuAction::SelectAll => {
+                let all = self.scene.scene().descendants(None);
+                self.scene.select_all(all);
+            }
             MenuAction::Duplicate => self.scene.duplicate_selection(),
             MenuAction::Delete => self.scene.delete_selection(),
             MenuAction::Create(template) => {
@@ -522,7 +592,8 @@ impl Editor {
             }
             MenuAction::Play => match self.scene.play_state() {
                 PlayState::Stopped => {
-                    self.scene.settings = self.game_settings();
+                    let settings = self.game_settings();
+                    self.scene.set_settings(settings);
                     self.scene.play();
                     self.show_windows_on_play(true, engine);
                 }
@@ -534,7 +605,8 @@ impl Editor {
                 PlayState::Stopped => {}
             },
             MenuAction::Step => {
-                self.scene.settings = self.game_settings();
+                let settings = self.game_settings();
+                self.scene.set_settings(settings);
                 self.scene.step();
             }
         }
@@ -563,6 +635,7 @@ impl Editor {
             project: self.project.as_mut(),
             scene: &mut self.scene,
             viewports: &mut self.viewports,
+            render_stats: &self.render_stats,
         };
         if let Err(error) = self.windows.open(id, &self.registry, &mut services) {
             log::error!("could not open window: {error}");
@@ -772,6 +845,9 @@ impl Editor {
         item(ui, "Redo", Some(&REDO), redo, MenuAction::Redo);
         ui.separator();
         let selected = self.scene.selection().is_some();
+        let paste = self.scene.can_paste();
+        item(ui, "Copy", Some(&COPY), selected, MenuAction::Copy);
+        item(ui, "Paste", Some(&PASTE), paste, MenuAction::Paste);
         item(
             ui,
             "Duplicate",
@@ -780,6 +856,13 @@ impl Editor {
             MenuAction::Duplicate,
         );
         item(ui, "Delete", None, selected, MenuAction::Delete);
+        item(
+            ui,
+            "Select All",
+            Some(&SELECT_ALL),
+            true,
+            MenuAction::SelectAll,
+        );
         ui.separator();
         self.window_menu(ui, EDIT_MENU, actions);
     }
@@ -892,6 +975,12 @@ fn status_bar(ui: &mut Ui, engine: &EngineContext) {
             ui.label("");
         }
     });
+}
+
+fn engine_components() -> ComponentRegistry {
+    let mut components = ComponentRegistry::with_engine_components();
+    engine_physics::register_functions(&mut components);
+    components
 }
 
 #[cfg(test)]

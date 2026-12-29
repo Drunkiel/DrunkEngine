@@ -114,14 +114,33 @@ impl SettingsSection for GraphicsSettings {
 pub struct PhysicsSettings {
     /// Meters per second squared; Y points up.
     pub gravity: [f64; 3],
+    /// More are more exact, for example in high stacks, but take more time.
     pub solver_iterations: u32,
+    /// Pairs of layers whose objects do not collide with each other.
+    pub ignored_layers: Vec<[u8; 2]>,
+}
+
+impl PhysicsSettings {
+    pub fn layers_collide(&self, a: u8, b: u8) -> bool {
+        !self.ignored_layers.contains(&[a.min(b), a.max(b)])
+    }
+
+    pub fn set_layers_collide(&mut self, a: u8, b: u8, collide: bool) {
+        let pair = [a.min(b), a.max(b)];
+        self.ignored_layers.retain(|ignored| *ignored != pair);
+        if !collide {
+            self.ignored_layers.push(pair);
+            self.ignored_layers.sort_unstable();
+        }
+    }
 }
 
 impl Default for PhysicsSettings {
     fn default() -> Self {
         Self {
             gravity: [0.0, -9.81, 0.0],
-            solver_iterations: 6,
+            solver_iterations: 4,
+            ignored_layers: Vec::new(),
         }
     }
 }
@@ -206,6 +225,8 @@ pub struct TagsAndLayers {
     pub tags: Vec<String>,
     /// The position in the list is the number of the layer.
     pub layers: Vec<String>,
+    /// Sprites in later layers are in front. Objects refer to them by name.
+    pub sorting_layers: Vec<String>,
 }
 
 impl TagsAndLayers {
@@ -218,6 +239,7 @@ impl Default for TagsAndLayers {
         Self {
             tags: vec!["Player".to_owned(), "MainCamera".to_owned()],
             layers: vec!["Default".to_owned(), "UI".to_owned()],
+            sorting_layers: vec!["Default".to_owned()],
         }
     }
 }

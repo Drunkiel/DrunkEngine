@@ -134,11 +134,16 @@ impl WindowState {
             pixels_per_point,
             viewports: editor.take_viewports(),
         };
-        // Lets the window system decide when the window is redrawn next. Only
-        // valid directly before presenting.
-        let outcome = self
-            .renderer
-            .render(frame, || self.window.pre_present_notify())?;
+        let vertical_sync = editor.uses_vertical_sync();
+        self.renderer.set_vertical_sync(vertical_sync);
+        let outcome = self.renderer.render(frame, || {
+            // Lets the window system decide when the window is redrawn next. Only
+            // valid directly before presenting.
+            if vertical_sync {
+                self.window.pre_present_notify();
+            }
+        })?;
+        editor.set_render_stats(self.host, self.renderer.stats());
         if outcome == RenderOutcome::Retry {
             self.window.request_redraw();
         }

@@ -55,6 +55,13 @@ pub enum RenderOutcome {
     Hidden,
 }
 
+/// How much the scenes of a frame contain, without what is outside of their pictures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderStats {
+    pub objects: u32,
+    pub triangles: u64,
+}
+
 /// Draws to one window. Renderers made with [`Renderer::for_window`] share the
 /// Vulkan device, but own everything that belongs to their window.
 ///
@@ -74,6 +81,7 @@ pub struct Renderer {
 
     format: vk::SurfaceFormatKHR,
     window_size: [u32; 2],
+    vertical_sync: bool,
     swapchain_outdated: bool,
     /// Textures used by the last submitted frame but not needed any more.
     textures_to_free: Vec<TextureId>,
@@ -137,6 +145,7 @@ impl Renderer {
             device,
             format,
             window_size,
+            vertical_sync: true,
             swapchain_outdated: true,
             textures_to_free: Vec::new(),
         })
@@ -151,6 +160,21 @@ impl Renderer {
     pub fn resize(&mut self, window_size: [u32; 2]) {
         self.window_size = window_size;
         self.swapchain_outdated = true;
+    }
+
+    /// Without vertical synchronization, frames do not wait for the screen and may tear.
+    pub fn set_vertical_sync(&mut self, enabled: bool) {
+        if self.vertical_sync != enabled {
+            self.vertical_sync = enabled;
+            self.swapchain_outdated = true;
+        }
+    }
+
+    /// The scenes of the last frame.
+    pub fn stats(&self) -> RenderStats {
+        self.scenes
+            .as_ref()
+            .map_or_else(RenderStats::default, ScenePass::stats)
     }
 
     /// `before_present` runs right before the frame is handed to the window
@@ -192,7 +216,7 @@ impl Renderer {
         let image = &swapchain.images[image_index as usize];
 
         begin_commands(&self.device, &self.frame)?;
-        if let Some(scenes) = &self.scenes {
+        if let Some(scenes) = &mut self.scenes {
             scenes.record(self.frame.command_buffer);
         }
         begin_ui_pass(
@@ -289,6 +313,7 @@ impl Renderer {
             self.render_pass.clone(),
             self.format,
             self.window_size,
+            self.vertical_sync,
             self.swapchain.as_ref(),
         )?;
         // Without a swapchain, keep trying until the window has an area again.

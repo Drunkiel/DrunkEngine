@@ -1,0 +1,366 @@
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use image::{ImageReader, RgbaImage, imageops::FilterType};
+use serde::{Deserialize, Serialize};
+
+use crate::{AssetId, builtin};
+
+/// How a texture is drawn larger or smaller than it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Filter {
+    /// Keeps pixels sharp, for pixel art.
+    Point,
+    #[default]
+    Bilinear,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpriteMode {
+    /// The whole image is one sprite.
+    #[default]
+    Single,
+    /// The image contains several sprites, made in the Sprite Editor.
+    Multiple,
+}
+
+/// A part of an image in pixels. `y` counts from the top.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpriteRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl SpriteRect {
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn right(&self) -> u32 {
+        self.x + self.width
+    }
+
+    pub fn bottom(&self) -> u32 {
+        self.y + self.height
+    }
+
+    /// The part that is inside of an image, at least one pixel large.
+    pub fn clamped(self, [width, height]: [u32; 2]) -> Self {
+        let x = self.x.min(width.saturating_sub(1));
+        let y = self.y.min(height.saturating_sub(1));
+        Self {
+            x,
+            y,
+            width: self.width.clamp(1, (width - x).max(1)),
+            height: self.height.clamp(1, (height - y).max(1)),
+        }
+    }
+
+    pub fn touches(&self, other: &Self) -> bool {
+        self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
+    }
+
+    pub fn union(&self, other: &Self) -> Self {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        Self {
+            x,
+            y,
+            width: self.right().max(other.right()) - x,
+            height: self.bottom().max(other.bottom()) - y,
+        }
+    }
+
+    pub fn area(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height)
+    }
+
+    /// The number of pixels in both.
+    pub fn common_area(&self, other: &Self) -> u64 {
+        let length = |a: [u32; 2], b: [u32; 2]| a[1].min(b[1]).saturating_sub(a[0].max(b[0]));
+        u64::from(length([self.x, self.right()], [other.x, other.right()]))
+            * u64::from(length([self.y, self.bottom()], [other.y, other.bottom()]))
+    }
+}
+
+/// Widths in pixels of the sides that are not stretched when a sprite is sliced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Border {
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
+}
+
+impl Border {
+    pub const fn all(width: u32) -> Self {
+        Self {
+            left: width,
+            right: width,
+            top: width,
+            bottom: width,
+        }
+    }
+}
+
+/// A sprite in an image with several of them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpriteData {
+    /// Unique within the image, and never changed, because scenes refer to it.
+    pub id: u32,
+    pub name: String,
+    pub rect: SpriteRect,
+    #[serde(default = "center")]
+    pub pivot: [f32; 2],
+    #[serde(default)]
+    pub border: Border,
+}
+
+fn center() -> [f32; 2] {
+    [0.5, 0.5]
+}
+
+/// How an image is imported.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextureSettings {
+    /// How many pixels are as long as one unit of the world.
+    pub pixels_per_unit: f32,
+    pub filter: Filter,
+    pub sprite_mode: SpriteMode,
+    /// The point of the image that is at the position of an object, from (0, 0) in the
+    /// bottom left corner to (1, 1). Only for a single sprite.
+    pub pivot: [f32; 2],
+    /// Only for a single sprite.
+    pub border: Border,
+    /// Used only for several sprites, but kept if the mode changes.
+    pub sprites: Vec<SpriteData>,
+}
+
+impl Default for TextureSettings {
+    fn default() -> Self {
+        Self {
+            pixels_per_unit: 100.0,
+            filter: Filter::default(),
+            sprite_mode: SpriteMode::default(),
+            pivot: center(),
+            border: Border::default(),
+            sprites: Vec::new(),
+        }
+    }
+}
+
+impl TextureSettings {
+    /// An id that no sprite has yet.
+    pub fn unused_sprite_id(&self) -> u32 {
+        self.sprites.iter().map(|s| s.id).max().unwrap_or(0) + 1
+    }
+}
+
+/// The number of the sprite that is all of an image.
+pub const WHOLE_TEXTURE: u32 = 0;
+
+#[derive(Clone, Debug)]
+enum Source {
+    File(PathBuf),
+    /// Drawn by the engine.
+    Builtin,
+}
+
+/// An image of the project. It never changes: when the file or the settings do, the
+/// library makes a new one.
+#[derive(Debug)]
+pub struct TextureAsset {
+    pub id: AssetId,
+    /// Different for every texture that was ever made. For caches.
+    pub version: u64,
+    /// The file name without its extension.
+    pub name: String,
+    /// In pixels.
+    pub size: [u32; 2],
+    pub settings: TextureSettings,
+    source: Source,
+}
+
+/// The decoded contents of an image.
+pub struct Pixels {
+    pub size: [u32; 2],
+    /// Four bytes per pixel, rows from the top, with straight alpha.
+    pub rgba: Vec<u8>,
+}
+
+impl Pixels {
+    pub fn alpha(&self, x: u32, y: u32) -> u8 {
+        let index = (y as usize * self.size[0] as usize + x as usize) * 4 + 3;
+        self.rgba.get(index).copied().unwrap_or(0)
+    }
+}
+
+impl TextureAsset {
+    /// Reads only the size of the image.
+    pub(crate) fn from_file(
+        id: AssetId,
+        path: PathBuf,
+        settings: TextureSettings,
+    ) -> Result<Self, String> {
+        let (width, height) = ImageReader::open(&path)
+            .and_then(ImageReader::with_guessed_format)
+            .map_err(|error| error.to_string())?
+            .into_dimensions()
+            .map_err(|error| error.to_string())?;
+        if width == 0 || height == 0 {
+            return Err("the image is empty".to_owned());
+        }
+        let name = path
+            .file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(Self::new(
+            id,
+            name,
+            [width, height],
+            settings,
+            Source::File(path),
+        ))
+    }
+
+    pub(crate) fn builtin(
+        id: AssetId,
+        name: &str,
+        size: [u32; 2],
+        settings: TextureSettings,
+    ) -> Self {
+        Self::new(id, name.to_owned(), size, settings, Source::Builtin)
+    }
+
+    fn new(
+        id: AssetId,
+        name: String,
+        size: [u32; 2],
+        settings: TextureSettings,
+        source: Source,
+    ) -> Self {
+        static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id,
+            version: NEXT_VERSION.fetch_add(1, Ordering::Relaxed),
+            name,
+            size,
+            settings,
+            source,
+        }
+    }
+
+    /// `None` for images of the engine.
+    pub fn path(&self) -> Option<&PathBuf> {
+        match &self.source {
+            Source::File(path) => Some(path),
+            Source::Builtin => None,
+        }
+    }
+
+    /// Decodes the image. It becomes smaller if one of its sides is longer than
+    /// `max_side`.
+    pub fn load(&self, max_side: u32) -> Result<Pixels, String> {
+        let Source::File(path) = &self.source else {
+            return Ok(builtin::draw(self.id, self.size));
+        };
+        let image = ImageReader::open(path)
+            .and_then(ImageReader::with_guessed_format)
+            .map_err(|error| error.to_string())?
+            .decode()
+            .map_err(|error| error.to_string())?;
+        let longest = image.width().max(image.height());
+        let image: RgbaImage = if longest > max_side {
+            image
+                .resize(max_side, max_side, FilterType::Triangle)
+                .into_rgba8()
+        } else {
+            image.into_rgba8()
+        };
+        Ok(Pixels {
+            size: [image.width(), image.height()],
+            rgba: image.into_raw(),
+        })
+    }
+
+    /// The sprite with this id. Images with a single sprite have the same one for all
+    /// ids, so that references survive a change of the mode.
+    pub fn sprite(&self, id: u32) -> Option<SpriteView<'_>> {
+        let settings = &self.settings;
+        let (name, rect, pivot, border) = match settings.sprite_mode {
+            SpriteMode::Single => (
+                &self.name,
+                SpriteRect::new(0, 0, self.size[0], self.size[1]),
+                settings.pivot,
+                settings.border,
+            ),
+            SpriteMode::Multiple => {
+                let sprite = settings.sprites.iter().find(|sprite| sprite.id == id)?;
+                // The image can have become smaller.
+                let rect = sprite.rect.clamped(self.size);
+                (&sprite.name, rect, sprite.pivot, sprite.border)
+            }
+        };
+        Some(SpriteView {
+            name,
+            rect,
+            pivot,
+            border,
+            pixels_per_unit: settings.pixels_per_unit.max(0.001),
+            texture_size: self.size,
+        })
+    }
+
+    /// The ids of all sprites in the image.
+    pub fn sprite_ids(&self) -> Vec<u32> {
+        match self.settings.sprite_mode {
+            SpriteMode::Single => vec![WHOLE_TEXTURE],
+            SpriteMode::Multiple => self.settings.sprites.iter().map(|s| s.id).collect(),
+        }
+    }
+}
+
+/// Everything needed to draw a sprite.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpriteView<'a> {
+    pub name: &'a str,
+    pub rect: SpriteRect,
+    pub pivot: [f32; 2],
+    pub border: Border,
+    pub pixels_per_unit: f32,
+    pub texture_size: [u32; 2],
+}
+
+impl SpriteView<'_> {
+    /// In units of the world.
+    pub fn size(&self) -> [f32; 2] {
+        [self.rect.width, self.rect.height].map(|side| side as f32 / self.pixels_per_unit)
+    }
+
+    /// The corners in the texture, from (0, 0) at the top left to (1, 1): left, top,
+    /// right, bottom.
+    pub fn uv(&self) -> [f32; 4] {
+        let [width, height] = self.texture_size.map(|side| side as f32);
+        [
+            self.rect.x as f32 / width,
+            self.rect.y as f32 / height,
+            self.rect.right() as f32 / width,
+            self.rect.bottom() as f32 / height,
+        ]
+    }
+}

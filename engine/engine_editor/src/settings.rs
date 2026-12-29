@@ -19,6 +19,14 @@ impl SettingsPage {
         title: impl Into<String>,
         draw: impl Fn(&mut Ui, &mut T) + 'static,
     ) -> Self {
+        Self::with_project(title, move |ui, section, _| draw(ui, section))
+    }
+
+    /// Like [`new`](Self::new), for pages that also need to know other sections.
+    pub fn with_project<T: SettingsSection>(
+        title: impl Into<String>,
+        draw: impl Fn(&mut Ui, &mut T, &mut Project) + 'static,
+    ) -> Self {
         Self {
             id: T::ID,
             title: title.into(),
@@ -39,11 +47,11 @@ impl SettingsPage {
 fn draw_section<T: SettingsSection>(
     ui: &mut Ui,
     project: &mut Project,
-    draw: &impl Fn(&mut Ui, &mut T),
+    draw: &impl Fn(&mut Ui, &mut T, &mut Project),
 ) {
     let result = match project.settings.get::<T>() {
         Ok(mut section) => {
-            draw(ui, &mut section);
+            draw(ui, &mut section, project);
             project.settings.set(&section).map(|_| ())
         }
         Err(error) => {

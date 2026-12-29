@@ -5,7 +5,10 @@ use std::{collections::BTreeMap, collections::BTreeSet, fmt::Write as _};
 use engine_scene::{
     ComponentInfo, ComponentRegistry,
     bevy_reflect::enums::EnumInfo,
+    input::PLAYER_INPUT,
     interop::{FieldType, ValueType},
+    physics::RIGIDBODY,
+    ui::BUTTON,
 };
 
 /// `Transform` is written by hand, because it knows the hierarchy.
@@ -13,6 +16,31 @@ const TRANSFORM: &str = "engine.transform";
 
 /// Members that every component has already.
 const INHERITED: [&str; 5] = ["name", "transform", "gameObject", "tag", "enabled"];
+
+/// Members that are declared by the base class of a group of components, see
+/// [`ComponentInfo::group`].
+const INHERITED_FROM_GROUP: [&str; 14] = [
+    "isTrigger",
+    "friction",
+    "bounciness",
+    "connectedBody",
+    "enableCollision",
+    "interactable",
+    "normalColor",
+    "highlightedColor",
+    "pressedColor",
+    "selectedColor",
+    "disabledColor",
+    "fadeDuration",
+    "targetGraphic",
+    "navigation",
+];
+
+/// Classes that work with the generated ones for physics.
+const PHYSICS: &str = include_str!("physics.cs");
+
+/// Classes that work with the generated ones for user interfaces and input.
+const UI: &str = include_str!("ui.cs");
 
 /// Additions to generated classes.
 const CAMERA: &str = "
@@ -66,7 +94,7 @@ pub fn generate(registry: &ComponentRegistry) -> String {
             }
         }
         debug_assert_eq!(registry.index_of(info.id()), Some(index));
-        let class = class(info, &enums);
+        let class = class(info, registry, &enums);
         namespaces.entry(namespace).or_default().push_str(&class);
     }
     for (namespace, info) in enums.values() {
@@ -85,17 +113,25 @@ pub fn generate(registry: &ComponentRegistry) -> String {
     if registry.index_of("engine.camera").is_some() {
         code.push_str(CAMERA);
     }
+    if registry.index_of(RIGIDBODY).is_some() {
+        code.push_str(PHYSICS);
+    }
+    if registry.index_of(BUTTON).is_some() && registry.index_of(PLAYER_INPUT).is_some() {
+        code.push_str(UI);
+    }
     code
 }
 
 type Enums = BTreeMap<&'static str, (String, &'static EnumInfo)>;
 
-fn class(info: &ComponentInfo, enums: &Enums) -> String {
+fn class(info: &ComponentInfo, registry: &ComponentRegistry, enums: &Enums) -> String {
     let mut members = String::new();
     for (index, field) in info.fields().iter().enumerate() {
         let name = camel_case(field.name);
         let new = if INHERITED.contains(&name.as_str()) {
             "new "
+        } else if info.group().is_some() && INHERITED_FROM_GROUP.contains(&name.as_str()) {
+            "override "
         } else {
             ""
         };
@@ -105,6 +141,35 @@ fn class(info: &ComponentInfo, enums: &Enums) -> String {
                 format!("GetText({index})"),
                 format!("SetText({index}, value)"),
             ),
+            FieldType::Value(
+                value @ (ValueType::Sprite | ValueType::Font | ValueType::InputActions),
+            ) => {
+                let kind = match value {
+                    ValueType::Sprite => "Sprite",
+                    ValueType::Font => "Font",
+                    _ => "InputActions",
+                };
+                (
+                    type_name(value).to_owned(),
+                    format!("Get{kind}({index})"),
+                    format!("Set{kind}({index}, value)"),
+                )
+            }
+            FieldType::Value(ValueType::Object) => {
+                let required = field.requires.and_then(|id| registry.get(id));
+                match required {
+                    Some(required) => {
+                        let name = class_name(required);
+                        let get = format!("GetObject<{name}>({index})");
+                        (name, get, format!("SetObject({index}, value)"))
+                    }
+                    None => (
+                        type_name(ValueType::Object).to_owned(),
+                        format!("GetObject({index})"),
+                        format!("SetObject({index}, value)"),
+                    ),
+                }
+            }
             FieldType::Value(value) => (
                 type_name(value).to_owned(),
                 format!("Get<{}>({index})", type_name(value)),
@@ -155,9 +220,10 @@ fn class(info: &ComponentInfo, enums: &Enums) -> String {
         let _ = write!(members, "            {call};\n        }}\n\n");
     }
     format!(
-        "\n    [NativeComponent(\"{}\")]\n    public partial class {} : NativeComponent\n    {{\n{}    }}\n",
+        "\n    [NativeComponent(\"{}\")]\n    public partial class {} : {}\n    {{\n{}    }}\n",
         info.id(),
         info.type_name(),
+        info.group().unwrap_or("NativeComponent"),
         members.trim_end_matches('\n').to_owned() + if members.is_empty() { "" } else { "\n" }
     )
 }
@@ -175,6 +241,11 @@ fn enumeration(info: &EnumInfo) -> String {
 
 fn enum_name(info: &EnumInfo) -> &'static str {
     info.type_path_table().ident().unwrap_or("Unnamed")
+}
+
+/// The full name of the class of a component.
+fn class_name(info: &ComponentInfo) -> String {
+    format!("global::{}.{}", namespace(info.id()), info.type_name())
 }
 
 /// `engine.camera` is in `Engine`, `my_plugin.health` in `MyPlugin`.
@@ -205,10 +276,15 @@ fn type_name(value: ValueType) -> &'static str {
         ValueType::Vec2 => "global::Engine.Vector2",
         ValueType::Vec3 => "global::Engine.Vector3",
         ValueType::Color => "global::Engine.Color",
+        ValueType::Quat => "global::Engine.Quaternion",
+        ValueType::Object => "global::Engine.GameObject",
+        ValueType::Sprite => "global::Engine.Sprite",
+        ValueType::Font => "global::Engine.Font",
+        ValueType::InputActions => "global::Engine.InputActionAsset",
     }
 }
 
-fn pascal_case(name: &str) -> String {
+pub fn pascal_case(name: &str) -> String {
     name.split('_')
         .flat_map(|word| {
             let mut letters = word.chars();
@@ -249,9 +325,15 @@ mod tests {
         let code = generate(&ComponentRegistry::with_engine_components());
         for expected in [
             "[NativeComponent(\"engine.camera\")]\n    public partial class Camera : NativeComponent",
-            "public float fieldOfView\n        {\n            get => Get<float>(0);\n            set => Set(0, value);",
+            "public float fieldOfView\n        {\n            get => Get<float>(2);\n            set => Set(2, value);",
             "public global::Engine.Color background",
             "get => (global::Engine.PrimitiveMesh)Get<int>(0);",
+            "public global::Engine.Sprite sprite",
+            "public float fillAmount",
+            "get => GetObject<global::Engine.RectTransform>(14);",
+            "public partial class Button : Selectable",
+            "public override global::Engine.Image targetGraphic",
+            "public global::Engine.InputActionAsset actions",
             "public enum PrimitiveMesh\n    {\n        Cube,\n        Sphere,",
         ] {
             assert!(code.contains(expected), "missing {expected} in:\n{code}");

@@ -2,13 +2,19 @@
 
 use std::ops::RangeInclusive;
 
-use egui::{ComboBox, DragValue, Frame, Margin, RichText, Slider, TextEdit, Ui, emath::Numeric};
+use egui::{
+    ComboBox, DragValue, Frame, Grid, Margin, RichText, Slider, TextEdit, Ui, emath::Numeric,
+};
 use engine_editor::{
     EditorRegistrar, RegistryError, SettingsPage,
-    engine_project::sections::{
-        AntiAliasing, AudioSettings, GraphicsSettings, InputAxis, InputSettings, PhysicsSettings,
-        PlayerSettings, SpeakerMode, TagsAndLayers, TimeSettings, WindowMode,
+    engine_project::{
+        Project,
+        sections::{
+            AntiAliasing, AudioSettings, GraphicsSettings, InputAxis, InputSettings,
+            PhysicsSettings, PlayerSettings, SpeakerMode, TagsAndLayers, TimeSettings, WindowMode,
+        },
     },
+    engine_scene::assets::DEFAULT_SORTING_LAYER,
     theme::{self, property},
 };
 
@@ -16,7 +22,7 @@ pub fn register(registrar: &mut EditorRegistrar<'_>) -> Result<(), RegistryError
     registrar.register_settings(SettingsPage::new("Player", player))?;
     registrar.register_settings(SettingsPage::new("Time", time))?;
     registrar.register_settings(SettingsPage::new("Graphics", graphics))?;
-    registrar.register_settings(SettingsPage::new("Physics", physics))?;
+    registrar.register_settings(SettingsPage::with_project("Physics", physics))?;
     registrar.register_settings(SettingsPage::new("Input", input))?;
     registrar.register_settings(SettingsPage::new("Audio", audio))?;
     registrar.register_settings(SettingsPage::new("Tags and Layers", tags_and_layers))
@@ -78,13 +84,10 @@ fn time(ui: &mut Ui, time: &mut TimeSettings) {
         0.001..=1.0,
         0.001,
     );
-    property(ui, "", |ui| {
-        ui.label(
-            RichText::new("Between two calls of FixedUpdate")
-                .small()
-                .weak(),
-        );
-    });
+    note(
+        ui,
+        "Between two steps of physics and two calls of FixedUpdate",
+    );
     number(
         ui,
         "Maximum Timestep (s)",
@@ -96,8 +99,11 @@ fn time(ui: &mut Ui, time: &mut TimeSettings) {
 }
 
 fn graphics(ui: &mut Ui, graphics: &mut GraphicsSettings) {
-    not_used_yet(ui, "3D rendering");
     checkbox(ui, "Vertical Sync", &mut graphics.vertical_sync);
+    note(
+        ui,
+        "The game waits for the screen. Turn it off to measure the frame rate",
+    );
     number(
         ui,
         "Frame Rate Limit",
@@ -105,9 +111,9 @@ fn graphics(ui: &mut Ui, graphics: &mut GraphicsSettings) {
         0..=1000,
         1.0,
     );
-    property(ui, "", |ui| {
-        ui.label(RichText::new("0 means no limit").small().weak());
-    });
+    note(ui, "0 means no limit");
+    ui.add_space(6.0);
+    note(ui, "Not used yet. Scenes are always drawn with 4x MSAA");
     choice(
         ui,
         "Anti-Aliasing",
@@ -121,8 +127,7 @@ fn graphics(ui: &mut Ui, graphics: &mut GraphicsSettings) {
     );
 }
 
-fn physics(ui: &mut Ui, physics: &mut PhysicsSettings) {
-    not_used_yet(ui, "physics");
+fn physics(ui: &mut Ui, physics: &mut PhysicsSettings, project: &mut Project) {
     property(ui, "Gravity (m/s²)", |ui| {
         for (axis, value) in ["X", "Y", "Z"].into_iter().zip(&mut physics.gravity) {
             ui.label(axis);
@@ -136,13 +141,56 @@ fn physics(ui: &mut Ui, physics: &mut PhysicsSettings) {
         1..=255,
         0.1,
     );
+    note(ui, "More are more exact, but take more time");
+    ui.add_space(8.0);
+    ui.strong("Layer Collision Matrix");
+    match project.settings.get::<TagsAndLayers>() {
+        Ok(layers) => layer_matrix(ui, physics, &layers.layers),
+        Err(error) => {
+            ui.label(RichText::new(error.to_string()).color(theme::ERROR));
+        }
+    }
+}
+
+/// Which layers collide with each other. Shows only layers with a name.
+fn layer_matrix(ui: &mut Ui, physics: &mut PhysicsSettings, names: &[String]) {
+    let layers: Vec<_> = (0_u8..)
+        .zip(names)
+        .filter(|(_, name)| !name.is_empty())
+        .collect();
+    Grid::new("layer_matrix")
+        .spacing([6.0, 2.0])
+        .show(ui, |ui| {
+            ui.label("");
+            for (layer, name) in &layers {
+                ui.vertical_centered(|ui| ui.label(layer.to_string()).on_hover_text(*name));
+            }
+            ui.end_row();
+            for (row, (layer, name)) in layers.iter().enumerate() {
+                ui.label(format!("{layer}  {name}"));
+                // Every pair is shown once.
+                for (other, other_name) in &layers[..=row] {
+                    let mut collide = physics.layers_collide(*layer, *other);
+                    let checkbox = ui.checkbox(&mut collide, "");
+                    if checkbox
+                        .on_hover_text(format!("{name} / {other_name}"))
+                        .changed()
+                    {
+                        physics.set_layers_collide(*layer, *other, collide);
+                    }
+                }
+                ui.end_row();
+            }
+        });
 }
 
 fn input(ui: &mut Ui, input: &mut InputSettings) {
     ui.label(
         RichText::new(
             "Scripts read axes with Input.GetAxis. Keys have the names of KeyCode, \
-             such as W, Space, LeftArrow or Alpha1.",
+             such as W, Space, LeftArrow or Alpha1. For gamepads, and for controls that the \
+             player can change, use a file with input actions: Create, Input Actions in the \
+             Project window.",
         )
         .small()
         .weak(),
@@ -201,12 +249,13 @@ fn audio(ui: &mut Ui, audio: &mut AudioSettings) {
 }
 
 fn tags_and_layers(ui: &mut Ui, settings: &mut TagsAndLayers) {
-    not_used_yet(ui, "scenes");
     ui.strong("Tags");
+    note(ui, "Not used yet. They are only saved with the project.");
     name_list(ui, "Tag", &mut settings.tags, usize::MAX, true);
     ui.add_space(8.0);
     ui.strong("Layers");
-    // Objects will refer to layers by number, so removing one from the middle
+    note(ui, "Every object has one of these, see the Inspector.");
+    // Objects refer to layers by number, so removing one from the middle
     // would change the layer of others.
     name_list(
         ui,
@@ -215,6 +264,53 @@ fn tags_and_layers(ui: &mut Ui, settings: &mut TagsAndLayers) {
         TagsAndLayers::MAX_LAYERS,
         false,
     );
+    ui.add_space(8.0);
+    ui.strong("Sorting Layers");
+    note(
+        ui,
+        "Sprites in later layers are in front. Objects refer to layers by name, so after \
+         renaming one, choose it again in the Sprite Renderers.",
+    );
+    sorting_layers(ui, &mut settings.sorting_layers);
+}
+
+fn sorting_layers(ui: &mut Ui, layers: &mut Vec<String>) {
+    let count = layers.len();
+    let mut removed = None;
+    let mut swapped = None;
+    for (index, name) in layers.iter_mut().enumerate() {
+        // Sprites whose layer does not exist are in this one.
+        let is_default = name == DEFAULT_SORTING_LAYER;
+        property(ui, &format!("Sorting Layer {index}"), |ui| {
+            ui.add_enabled_ui(!is_default, |ui| {
+                if ui.button("Remove").clicked() {
+                    removed = Some(index);
+                }
+            });
+            ui.add_enabled_ui(index > 0, |ui| {
+                if ui.button("Up").clicked() {
+                    swapped = Some(index - 1);
+                }
+            });
+            ui.add_enabled_ui(index + 1 < count, |ui| {
+                if ui.button("Down").clicked() {
+                    swapped = Some(index);
+                }
+            });
+            ui.add_enabled_ui(!is_default, |ui| {
+                ui.add(TextEdit::singleline(name).desired_width(f32::INFINITY));
+            });
+        });
+    }
+    if let Some(index) = swapped {
+        layers.swap(index, index + 1);
+    }
+    if let Some(index) = removed {
+        layers.remove(index);
+    }
+    if ui.button("Add Sorting Layer").clicked() {
+        layers.push(format!("New Layer {}", layers.len()));
+    }
 }
 
 /// `remove_any` allows removing every entry instead of only the last one.
@@ -238,6 +334,12 @@ fn name_list(ui: &mut Ui, label: &str, names: &mut Vec<String>, max: usize, remo
         if ui.button(format!("Add {label}")).clicked() {
             names.push(String::new());
         }
+    });
+}
+
+fn note(ui: &mut Ui, text: &str) {
+    property(ui, "", |ui| {
+        ui.label(RichText::new(text).small().weak());
     });
 }
 

@@ -76,6 +76,21 @@ public sealed class GameObject : Object
         ScriptRunner.RefreshActive();
     }
 
+    /// <summary>From 0 to 31. Decides which objects collide with each other, and which
+    /// ones <see cref="LayerMask"/> selects.</summary>
+    public int layer
+    {
+        get => Native.GetLayer(CheckedId);
+        set
+        {
+            if (value is < 0 or > 31)
+            {
+                throw new ArgumentOutOfRangeException(nameof(value), "Layers are numbered from 0 to 31.");
+            }
+            Native.SetLayer(CheckedId, value);
+        }
+    }
+
     public override int GetInstanceID() => unchecked((int)Id);
 
     // Components
@@ -114,7 +129,14 @@ public sealed class GameObject : Object
         }
         if (type.IsSubclassOf(typeof(NativeComponent)))
         {
-            return Native.HasComponent(id, ComponentTypes.IndexOf(type)) ? GetNative(type) : null;
+            foreach (Type match in ComponentTypes.Matching(type))
+            {
+                if (Native.HasComponent(id, ComponentTypes.IndexOf(match)))
+                {
+                    return GetNative(match);
+                }
+            }
+            return null;
         }
         foreach (MonoBehaviour script in Scripts)
         {
@@ -177,9 +199,12 @@ public sealed class GameObject : Object
     {
         if (type.IsSubclassOf(typeof(NativeComponent)))
         {
-            if (GetComponent(type) is T component)
+            foreach (Type match in ComponentTypes.Matching(type))
             {
-                result.Add(component);
+                if (Native.HasComponent(CheckedId, ComponentTypes.IndexOf(match)) && GetNative(match) is T component)
+                {
+                    result.Add(component);
+                }
             }
             return;
         }

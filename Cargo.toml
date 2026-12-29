@@ -1,8 +1,11 @@
 [workspace]
 resolver = "3"
 members = [
+    "engine/engine_assets",
     "engine/engine_core",
     "engine/engine_editor",
+    "engine/engine_input",
+    "engine/engine_physics",
     "engine/engine_project",
     "engine/engine_renderer",
     "engine/engine_scene",
@@ -20,8 +23,11 @@ edition = "2024"
 rust-version = "1.95"
 
 [workspace.dependencies]
+engine_assets = { path = "engine/engine_assets" }
 engine_core = { path = "engine/engine_core" }
 engine_editor = { path = "engine/engine_editor" }
+engine_input = { path = "engine/engine_input" }
+engine_physics = { path = "engine/engine_physics" }
 engine_project = { path = "engine/engine_project" }
 engine_renderer = { path = "engine/engine_renderer" }
 engine_scene = { path = "engine/engine_scene" }
@@ -36,6 +42,10 @@ egui-winit = "0.36"
 egui_dock = "0.21.1"
 egui-ash-renderer = "0.13"
 
+# Both are also used by the libraries for windows, so they cost nothing extra.
+ab_glyph = "0.2.33"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+
 ash = "0.38"
 ash-window = "0.13"
 # bevy_reflect implements reflection for one version of glam, which must match.
@@ -43,15 +53,28 @@ bevy_ecs = { version = "0.20", default-features = false, features = ["std", "bev
 bevy_reflect = { version = "0.20", default-features = false, features = ["std", "glam"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 glam = { version = "0.33", features = ["bytemuck"] }
+# Gamepads. Needs libudev on Linux.
+gilrs = "0.11.2"
 libloading = "0.8"
 log = "0.4"
 naga = { version = "30.0", features = ["wgsl-in", "spv-out"] }
+# Uses glam for its math too, in the version above.
+rapier3d = { version = "0.36", features = ["parallel"] }
 raw-window-handle = "0.6"
 rfd = "0.18"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 trash = "5.3"
 winit = "0.30"
+
+# Unoptimized code is too slow for thousands of objects. Dependencies are compiled
+# only once, so they get everything; for the engine this is a compromise with the
+# time of a build.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

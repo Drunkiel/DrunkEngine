@@ -14,15 +14,25 @@ use glam::Mat4;
 use serde_json::Value;
 
 use crate::{
-    ComponentRegistry, GameObject, ObjectData, ObjectId, SceneSnapshot,
+    ComponentRegistry, GameObject, MAX_LAYER, ObjectData, ObjectId, SceneSnapshot,
+    StructureChanges,
+    assets::{Assets, SortingLayers},
     components::Transform,
+    object,
     scripts::{Scripts, replace_references},
+    snapshot::{CachedObject, SnapshotCache},
+    ui::TextCache,
 };
 
 /// Component data that cannot be used, because its plugin is missing or the
 /// data is invalid. Kept so that saving the scene does not lose it.
 #[derive(Component, Clone, Default)]
 struct UnusedComponents(BTreeMap<String, Value>);
+
+/// An object with everything below it, for [`Scene::paste`]. Can also be used in
+/// another scene.
+#[derive(Clone, Debug)]
+pub struct ObjectCopy(Vec<ObjectData>);
 
 /// A hierarchy of game objects in a `bevy_ecs` world.
 ///
@@ -41,8 +51,12 @@ pub struct Scene {
 
 impl Scene {
     pub fn new(registry: Arc<ComponentRegistry>) -> Self {
+        let mut world = World::new();
+        world.init_resource::<Assets>();
+        world.init_resource::<SortingLayers>();
+        world.init_resource::<TextCache>();
         Self {
-            world: World::new(),
+            world,
             registry,
             entities: HashMap::new(),
             roots: Vec::new(),
@@ -76,8 +90,9 @@ impl Scene {
     /// Creates an object as the last child of `parent`, or as a root.
     pub fn create(&mut self, name: &str, parent: Option<ObjectId>) -> ObjectId {
         let id = ObjectId(self.next_id);
-        let entity = self.spawn(id, name.to_owned(), true);
+        let entity = self.spawn(id);
         self.attach(entity, parent.and_then(|id| self.entity(id)), None);
+        self.set_name(id, name);
         id
     }
 
@@ -85,48 +100,84 @@ impl Scene {
     pub fn remove(&mut self, id: ObjectId) {
         if let Some(entity) = self.entity(id) {
             self.revision += 1;
-            self.roots.retain(|root| *root != entity);
+            if self.world.get::<ChildOf>(entity).is_none() {
+                self.roots.retain(|root| *root != entity);
+            }
+            let mut removed = Vec::new();
+            self.visit_below(entity, &mut |entity| removed.push(entity));
+            for entity in removed {
+                if let Some(id) = self.id_of(entity) {
+                    self.entities.remove(&id);
+                }
+                StructureChanges::add(&mut self.world, entity);
+            }
             // Also despawns the children.
             self.world.despawn(entity);
-            let world = &self.world;
-            self.entities
-                .retain(|_, entity| world.get_entity(*entity).is_ok());
         }
     }
 
     /// Copies an object with everything below it, and places the copy after it.
     pub fn duplicate(&mut self, id: ObjectId) -> Option<ObjectId> {
-        let entity = self.entity(id)?;
-        let mut objects = Vec::new();
-        self.save_object(entity, &mut objects);
+        let copy = self.copy(id)?;
+        let parent = self.parent(id);
+        let index = self.siblings(parent).iter().position(|s| *s == id)?;
+        let copy = self.paste(&copy, parent)?;
+        self.move_to(copy, parent, Some(index + 1));
+        Some(copy)
+    }
 
-        let mut new_ids = HashMap::new();
-        for object in &mut objects {
-            let new_id = ObjectId(self.next_id + new_ids.len() as u64);
-            new_ids.insert(object.id, new_id);
-            object.id = new_id;
-            if let Some(parent) = object.parent
-                && let Some(new_parent) = new_ids.get(&parent)
-            {
-                object.parent = Some(*new_parent);
-            }
-        }
-        let copy = *new_ids.get(&id)?;
-        for object in &mut objects {
+    /// Remembers an object with everything below it.
+    pub fn copy(&self, id: ObjectId) -> Option<ObjectCopy> {
+        let mut objects = Vec::new();
+        self.save_object(self.entity(id)?, &mut objects);
+        Some(ObjectCopy(objects))
+    }
+
+    /// Adds copied objects as the last child of `parent`, or as a root. The transform
+    /// relative to the parent stays the same.
+    pub fn paste(&mut self, copy: &ObjectCopy, parent: Option<ObjectId>) -> Option<ObjectId> {
+        let first = ObjectId(self.next_id);
+        let new_ids: HashMap<_, _> = (self.next_id..)
+            .zip(&copy.0)
+            .map(|(new_id, object)| (object.id, ObjectId(new_id)))
+            .collect();
+        for (index, object) in copy.0.iter().enumerate() {
+            let mut object = object.clone();
+            object.id = *new_ids.get(&object.id)?;
+            object.parent = if index == 0 {
+                parent
+            } else {
+                object.parent.and_then(|id| new_ids.get(&id).copied())
+            };
             for script in &mut object.scripts {
                 script
                     .values
                     .values_mut()
                     .for_each(|value| replace_references(value, &new_ids));
             }
+            self.load_object(&object);
         }
-        for object in &objects {
-            self.load_object(object);
+        for id in new_ids.values() {
+            self.replace_component_references(*id, &new_ids);
         }
-        let parent = self.parent(id);
-        let index = self.siblings(parent).iter().position(|s| *s == id)?;
-        self.move_to(copy, parent, Some(index + 1));
-        Some(copy)
+        self.contains(first).then_some(first)
+    }
+
+    /// Makes references to copied objects refer to the copies.
+    fn replace_component_references(
+        &mut self,
+        id: ObjectId,
+        new_ids: &HashMap<ObjectId, ObjectId>,
+    ) {
+        let registry = self.registry.clone();
+        let Some(entity) = self.entity(id) else {
+            return;
+        };
+        for info in registry.iter().filter(|info| info.has_references()) {
+            info.edit(&mut self.world, entity, &mut |component| {
+                object::replace_references(component.as_partial_reflect_mut(), new_ids)
+            });
+        }
     }
 
     pub fn entity(&self, id: ObjectId) -> Option<Entity> {
@@ -156,7 +207,27 @@ impl Scene {
     }
 
     pub fn set_active(&mut self, id: ObjectId, active: bool) {
-        self.edit_component(id, |object: &mut GameObject| object.active = active);
+        let changed = self.edit_component(id, |object: &mut GameObject| {
+            std::mem::replace(&mut object.active, active) != active
+        });
+        if changed == Some(true) {
+            self.structure_changed(id);
+        }
+    }
+
+    /// `layer` is from 0 to [`MAX_LAYER`].
+    pub fn set_layer(&mut self, id: ObjectId, layer: u8) {
+        self.edit_component(id, |object: &mut GameObject| {
+            object.layer = layer.min(MAX_LAYER)
+        });
+        self.structure_changed(id);
+    }
+
+    /// Records the change for systems that need it.
+    pub(crate) fn structure_changed(&mut self, id: ObjectId) {
+        if let Some(entity) = self.entity(id) {
+            StructureChanges::add(&mut self.world, entity);
+        }
     }
 
     // Hierarchy
@@ -228,13 +299,9 @@ impl Scene {
     // Transforms
 
     pub fn world_matrix(&self, id: ObjectId) -> Mat4 {
-        let mut matrix = Mat4::IDENTITY;
-        let mut current = self.entity(id);
-        while let Some(entity) = current {
-            matrix = self.local_matrix(entity) * matrix;
-            current = self.world.get::<ChildOf>(entity).map(ChildOf::parent);
-        }
-        matrix
+        self.entity(id).map_or(Mat4::IDENTITY, |entity| {
+            Transform::world_matrix(&self.world, entity)
+        })
     }
 
     pub fn set_world_matrix(&mut self, id: ObjectId, matrix: Mat4) {
@@ -251,12 +318,16 @@ impl Scene {
 
     /// Whether the object and all its parents are active.
     pub fn is_active_in_hierarchy(&self, id: ObjectId) -> bool {
-        let mut current = Some(id);
-        while let Some(id) = current {
-            if !self.object(id).is_some_and(|object| object.active) {
+        let mut current = self.entity(id);
+        if current.is_none() {
+            return false;
+        }
+        while let Some(entity) = current {
+            let object = self.world.get::<GameObject>(entity);
+            if !object.is_some_and(|object| object.active) {
                 return false;
             }
-            current = self.parent(id);
+            current = self.world.get::<ChildOf>(entity).map(ChildOf::parent);
         }
         true
     }
@@ -264,14 +335,45 @@ impl Scene {
     /// The object itself and everything below it, parents first. All objects for
     /// `None`.
     pub fn descendants(&self, id: Option<ObjectId>) -> Vec<ObjectId> {
-        let mut result: Vec<_> = id.into_iter().filter(|id| self.contains(*id)).collect();
-        if id.is_some() && result.is_empty() {
-            return result;
-        }
-        for child in self.siblings(id) {
-            result.extend(self.descendants(Some(child)));
+        let mut result = Vec::new();
+        let mut add = |entity| result.extend(self.id_of(entity));
+        match id {
+            Some(id) => {
+                if let Some(entity) = self.entity(id) {
+                    self.visit_below(entity, &mut add);
+                }
+            }
+            None => {
+                for root in &self.roots {
+                    self.visit_below(*root, &mut add);
+                }
+            }
         }
         result
+    }
+
+    /// Calls `visit` for all objects in the order of the hierarchy, with the number of
+    /// objects above them and whether they have children. It returns whether to visit
+    /// these too.
+    pub fn visit_hierarchy(&self, mut visit: impl FnMut(&GameObject, usize, bool) -> bool) {
+        let mut open: Vec<_> = self.roots.iter().rev().map(|root| (*root, 0)).collect();
+        while let Some((entity, depth)) = open.pop() {
+            let Some(object) = self.world.get::<GameObject>(entity) else {
+                continue;
+            };
+            let children = self.children(entity);
+            if visit(object, depth, !children.is_empty()) {
+                open.extend(children.iter().rev().map(|child| (*child, depth + 1)));
+            }
+        }
+    }
+
+    /// Visits the entity itself first.
+    fn visit_below(&self, entity: Entity, visit: &mut impl FnMut(Entity)) {
+        visit(entity);
+        for child in self.children(entity) {
+            self.visit_below(*child, visit);
+        }
     }
 
     /// Calls `visit` with the world matrix of every active object, in the order of
@@ -341,11 +443,17 @@ impl Scene {
             .unwrap_or_default()
     }
 
-    /// Adds a component with its default values.
+    /// Adds a component with its default values, and the components it requires.
     pub fn add_component(&mut self, id: ObjectId, component: &str) {
         let registry = self.registry.clone();
         if let (Some(entity), Some(info)) = (self.entity(id), registry.get(component)) {
             info.insert_default(self.world_mut(), entity);
+            StructureChanges::add(&mut self.world, entity);
+            for required in info.requires() {
+                if !self.has_component(id, required) {
+                    self.add_component(id, required);
+                }
+            }
         }
     }
 
@@ -356,11 +464,19 @@ impl Scene {
         };
         if let Some(info) = registry.get(component) {
             info.remove(self.world_mut(), entity);
+            StructureChanges::add(&mut self.world, entity);
         } else {
             self.edit_component(id, |unused: &mut UnusedComponents| {
                 unused.0.remove(component);
             });
         }
+    }
+
+    /// A component of a type that is only known by its id.
+    pub fn reflected(&self, id: ObjectId, component: &str) -> Option<&dyn Reflect> {
+        self.registry
+            .get(component)?
+            .get(&self.world, self.entity(id)?)
     }
 
     /// Changes a component of a type that is only known by its id. `edit` returns
@@ -436,8 +552,10 @@ impl Scene {
     ) -> bool {
         let registry = self.registry.clone();
         let mut call = || {
-            let function = registry.at(component)?.functions().get(function)?;
+            let info = registry.at(component)?;
+            let function = info.functions().get(function)?;
             let entity = self.entity(id)?;
+            info.get(&self.world, entity)?;
             self.revision += 1;
             function.call(&mut self.world, entity, arguments, result)
         };
@@ -451,6 +569,53 @@ impl Scene {
         for root in &self.roots {
             self.save_object(*root, &mut objects);
         }
+        SceneSnapshot::new(objects.into_iter().map(Arc::new).collect())
+    }
+
+    /// Like [`snapshot`](Self::snapshot), but converts only objects that have changed
+    /// since the last call with this cache. The rest is taken from there.
+    pub fn snapshot_changes(&mut self, cache: &mut SnapshotCache) -> SceneSnapshot {
+        let now = self.world.change_tick();
+        let mut entities = Vec::with_capacity(self.entities.len());
+        for root in &self.roots {
+            self.visit_below(*root, &mut |entity| entities.push(entity));
+        }
+        let mut old = std::mem::take(&mut cache.0);
+        let mut objects = Vec::with_capacity(entities.len());
+        for entity in entities {
+            let Ok(entity_ref) = self.world.get_entity(entity) else {
+                continue;
+            };
+            let archetype = entity_ref.archetype();
+            let cached = old.remove(&entity).filter(|cached| {
+                cached.archetype == archetype.id()
+                    && !archetype.components().iter().any(|component| {
+                        entity_ref
+                            .get_change_ticks_by_id(*component)
+                            .is_some_and(|ticks| ticks.is_changed(cached.time, now))
+                    })
+            });
+            let data = match cached {
+                Some(cached) => cached.data,
+                None => match self.object_data(entity) {
+                    Some(data) => Arc::new(data),
+                    None => continue,
+                },
+            };
+            objects.push(data.clone());
+            let time = now;
+            let archetype = archetype.id();
+            cache.0.insert(
+                entity,
+                CachedObject {
+                    data,
+                    time,
+                    archetype,
+                },
+            );
+        }
+        // Changes from now on are newer than the snapshot.
+        self.world.increment_change_tick();
         SceneSnapshot::new(objects)
     }
 
@@ -462,9 +627,35 @@ impl Scene {
         }
     }
 
+    /// Like [`restore`](Self::restore), if the scene is still like `current`. Leaves
+    /// objects alone that are the same in both snapshots, unless objects were created,
+    /// removed or moved in the hierarchy.
+    pub fn restore_changes(&mut self, current: &SceneSnapshot, target: &SceneSnapshot) {
+        let place = |object: &Arc<ObjectData>| (object.id, object.parent);
+        let has_same_places = current
+            .objects
+            .iter()
+            .map(place)
+            .eq(target.objects.iter().map(place));
+        if !has_same_places {
+            self.restore(target);
+            return;
+        }
+        for (old, new) in current.objects.iter().zip(&target.objects) {
+            if !Arc::ptr_eq(old, new)
+                && old != new
+                && let Some(entity) = self.entity(new.id)
+            {
+                self.revision += 1;
+                self.load_contents(entity, new);
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.revision += 1;
         for root in std::mem::take(&mut self.roots) {
+            StructureChanges::add(&mut self.world, root);
             self.world.despawn(root);
         }
         self.entities.clear();
@@ -472,9 +663,14 @@ impl Scene {
     }
 
     fn save_object(&self, entity: Entity, objects: &mut Vec<ObjectData>) {
-        let Some(object) = self.world.get::<GameObject>(entity) else {
-            return;
-        };
+        objects.extend(self.object_data(entity));
+        for child in self.children(entity) {
+            self.save_object(*child, objects);
+        }
+    }
+
+    fn object_data(&self, entity: Entity) -> Option<ObjectData> {
+        let object = self.world.get::<GameObject>(entity)?;
         let mut components = self
             .world
             .get::<UnusedComponents>(entity)
@@ -492,17 +688,15 @@ impl Scene {
                 Err(error) => log::error!("could not save component `{}`: {error}", info.id()),
             }
         }
-        objects.push(ObjectData {
+        Some(ObjectData {
             id: object.id,
             name: object.name.clone(),
             active: object.active,
+            layer: object.layer,
             parent: self.parent(object.id),
             components,
             scripts: self.scripts(object.id).to_vec(),
-        });
-        for child in self.children(entity) {
-            self.save_object(*child, objects);
-        }
+        })
     }
 
     fn load_object(&mut self, object: &ObjectData) {
@@ -513,8 +707,25 @@ impl Scene {
         } else {
             object.id
         };
-        let entity = self.spawn(id, object.name.clone(), object.active);
+        let entity = self.spawn(id);
+        self.load_contents(entity, object);
+        self.attach(entity, object.parent.and_then(|id| self.entity(id)), None);
+    }
+
+    /// Replaces everything on an object.
+    fn load_contents(&mut self, entity: Entity, object: &ObjectData) {
+        if let Some(mut game_object) = self.world.get_mut::<GameObject>(entity) {
+            game_object.name.clone_from(&object.name);
+            game_object.active = object.active;
+            game_object.layer = object.layer.min(MAX_LAYER);
+        }
         let registry = self.registry.clone();
+        for info in registry.iter() {
+            if !object.components.contains_key(info.id()) && info.get(&self.world, entity).is_some()
+            {
+                info.remove(&mut self.world, entity);
+            }
+        }
         let mut unused = BTreeMap::new();
         for (component, value) in &object.components {
             let result = match registry.get(component) {
@@ -529,24 +740,38 @@ impl Scene {
                 unused.insert(component.clone(), value.clone());
             }
         }
-        if !unused.is_empty() {
-            self.world
-                .entity_mut(entity)
-                .insert(UnusedComponents(unused));
+        let mut entity_mut = self.world.entity_mut(entity);
+        if unused.is_empty() {
+            entity_mut.remove::<UnusedComponents>();
+        } else {
+            entity_mut.insert(UnusedComponents(unused));
         }
-        if !object.scripts.is_empty() {
+        let had_scripts = entity_mut.contains::<Scripts>();
+        if object.scripts.is_empty() {
+            entity_mut.remove::<Scripts>();
+        } else {
+            entity_mut.insert(Scripts(object.scripts.clone()));
+        }
+        if had_scripts || !object.scripts.is_empty() {
             self.scripts_revision += 1;
-            self.world
-                .entity_mut(entity)
-                .insert(Scripts(object.scripts.clone()));
         }
-        self.attach(entity, object.parent.and_then(|id| self.entity(id)), None);
+        // Every object needs one, also if the file does not say so.
+        if self.world.get::<Transform>(entity).is_none() {
+            self.world.entity_mut(entity).insert(Transform::default());
+        }
+        StructureChanges::add(&mut self.world, entity);
     }
 
-    fn spawn(&mut self, id: ObjectId, name: String, active: bool) -> Entity {
+    /// Creates an active object without a name.
+    fn spawn(&mut self, id: ObjectId) -> Entity {
         self.revision += 1;
         self.next_id = self.next_id.max(id.0.saturating_add(1));
-        let object = GameObject { id, name, active };
+        let object = GameObject {
+            id,
+            name: String::new(),
+            active: true,
+            layer: 0,
+        };
         let entity = self.world.spawn((object, Transform::default())).id();
         self.entities.insert(id, entity);
         entity
@@ -568,9 +793,10 @@ impl Scene {
                 self.roots.insert(index, entity);
             }
         }
+        StructureChanges::add(&mut self.world, entity);
     }
 
-    fn children(&self, entity: Entity) -> &[Entity] {
+    pub(crate) fn children(&self, entity: Entity) -> &[Entity] {
         self.world
             .get::<Children>(entity)
             .map_or(&[], |children| children)
@@ -586,7 +812,7 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use bevy_reflect::{Reflect, std_traits::ReflectDefault};
-    use glam::{Vec3, vec3};
+    use glam::{Vec2, Vec3, vec3};
     use serde_json::json;
 
     use super::*;
@@ -663,6 +889,38 @@ mod tests {
     }
 
     #[test]
+    fn copies_can_be_pasted_anywhere() {
+        let mut scene = Scene::new(registry(true));
+        let object = scene.create("object", None);
+        let child = scene.create("child", Some(object));
+        scene.edit_component(child, |t: &mut Transform| t.position.x = 3.0);
+        scene.add_script(child, "Follow");
+        scene.edit_script(child, "Follow", |script| {
+            script
+                .values
+                .insert("target".to_owned(), crate::object_reference(object));
+        });
+        let copy = scene.copy(object).unwrap();
+        // The original is not needed any more.
+        scene.remove(object);
+        let parent = scene.create("parent", None);
+        let pasted = [Some(parent), Some(parent), None].map(|p| scene.paste(&copy, p).unwrap());
+        assert_eq!(names(&scene, Some(parent)), ["object", "object"]);
+        assert_eq!(names(&scene, None), ["parent", "object"]);
+        for id in pasted {
+            let child = scene.siblings(Some(id))[0];
+            let target = &scene.scripts(child)[0].values["target"];
+            assert_eq!(crate::referenced_object(target), Some(id));
+            let position = scene.component::<Transform>(child).unwrap().position;
+            assert_eq!(position.x, 3.0);
+        }
+
+        let mut other = Scene::new(registry(true));
+        assert!(other.paste(&copy, None).is_some());
+        assert_eq!(other.descendants(None).len(), 2);
+    }
+
+    #[test]
     fn duplicate_copies_children_and_components() {
         let mut scene = Scene::new(registry(true));
         let a = scene.create("a", None);
@@ -712,6 +970,46 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_share_objects_that_have_not_changed() {
+        let mut scene = Scene::new(registry(true));
+        let ids = ["a", "b", "c"].map(|name| scene.create(name, None));
+        let child = scene.create("child", Some(ids[2]));
+        let mut cache = SnapshotCache::default();
+        let first = scene.snapshot_changes(&mut cache);
+        assert_eq!(first, scene.snapshot());
+
+        scene.edit_component(ids[1], |t: &mut Transform| t.position.x = 5.0);
+        scene.add_component(ids[2], "test.health");
+        let second = scene.snapshot_changes(&mut cache);
+        assert_eq!(second, scene.snapshot());
+        let shared: Vec<_> = (0..4)
+            .map(|i| Arc::ptr_eq(&first.objects[i], &second.objects[i]))
+            .collect();
+        assert_eq!(shared, [true, false, false, true]);
+
+        // Only the values are different, so entities stay.
+        let entity = scene.entity(ids[2]);
+        scene.restore_changes(&second, &first);
+        assert_eq!(scene.snapshot(), first);
+        assert_eq!(scene.entity(ids[2]), entity);
+        assert_eq!(scene.snapshot_changes(&mut cache), first);
+
+        for change in 0..3 {
+            let before = scene.snapshot_changes(&mut cache);
+            match change {
+                0 => scene.set_name(child, "renamed"),
+                1 => assert!(scene.move_to(child, None, Some(1))),
+                _ => scene.remove(ids[0]),
+            }
+            let after = scene.snapshot_changes(&mut cache);
+            assert_eq!(after, scene.snapshot());
+            assert_ne!(after, before);
+            scene.restore_changes(&after, &before);
+            assert_eq!(scene.snapshot(), before);
+        }
+    }
+
+    #[test]
     fn unknown_components_survive_and_missing_fields_get_defaults() {
         let mut scene = Scene::new(registry(true));
         let object = scene.create("object", None);
@@ -723,7 +1021,7 @@ mod tests {
         assert_eq!(without_plugin.unused_components(object), ["test.health"]);
         assert_eq!(without_plugin.snapshot(), snapshot);
 
-        let components = &mut snapshot.objects[0].components;
+        let components = &mut Arc::make_mut(&mut snapshot.objects[0]).components;
         components.insert("engine.camera".to_owned(), json!({ "priority": 3 }));
         components.insert("test.health".to_owned(), json!({ "points": "many" }));
         scene.restore(&snapshot);
@@ -741,7 +1039,7 @@ mod tests {
     fn snapshot_with_full_camera(snapshot: &SceneSnapshot, scene: &Scene) -> SceneSnapshot {
         let mut snapshot = snapshot.clone();
         let camera = scene.snapshot().objects[0].components["engine.camera"].clone();
-        snapshot.objects[0]
+        Arc::make_mut(&mut snapshot.objects[0])
             .components
             .insert("engine.camera".to_owned(), camera);
         snapshot
@@ -750,7 +1048,7 @@ mod tests {
     #[test]
     fn game_view_sees_the_object_in_front_of_the_camera() {
         let mut scene = Scene::new(registry(false));
-        assert!(render::game_view(&scene, 1.0).is_none());
+        assert!(render::game_view(&scene, Vec2::ONE).is_none());
         default_scene(&mut scene);
         let cube = ObjectTemplate::Mesh(PrimitiveMesh::Cube).create(&mut scene, None);
         scene.edit_component(cube, |t: &mut Transform| t.position = vec3(2.0, 1.0, 0.0));
@@ -758,7 +1056,7 @@ mod tests {
             r.color = Color::new(1.0, 0.0, 0.0)
         });
 
-        let view = render::game_view(&scene, 1.0).unwrap();
+        let view = render::game_view(&scene, Vec2::ONE).unwrap();
         assert_eq!(view.meshes.len(), 1);
         let point = (view.projection * view.view).project_point3(vec3(2.0, 1.0, 0.0));
         // X points right in the picture, as in Unity.
@@ -767,8 +1065,8 @@ mod tests {
 
         let position = glam::vec2(point.x * 0.5 + 0.5, 0.5 - point.y * 0.5);
         let ray = Ray::through_view(view.view, view.projection, position);
-        assert_eq!(pick(&scene, ray), Some(cube));
+        assert_eq!(pick(&scene, ray, Vec2::ONE), Some(cube));
         scene.set_active(cube, false);
-        assert_eq!(pick(&scene, ray), None);
+        assert_eq!(pick(&scene, ray, Vec2::ONE), None);
     }
 }

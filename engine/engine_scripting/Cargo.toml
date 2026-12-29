@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+engine_input.workspace = true
+engine_physics.workspace = true
 engine_project.workspace = true
 engine_scene.workspace = true
 libloading.workspace = true
@@ -13,6 +15,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+image.workspace = true
 bevy_ecs.workspace = true
 bevy_reflect.workspace = true
 

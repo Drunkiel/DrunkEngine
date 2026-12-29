@@ -8,7 +8,9 @@ namespace Engine.Internal;
 /// <summary>A field of a script that is shown in the Inspector and saved.</summary>
 /// <remarks>
 /// Values are JSON in the same form as those of engine components. References to
-/// objects and their components are `{"object": id}`.
+/// objects and their components are `{"object": id}`, those to fonts `{"font": id}`,
+/// those to sprites `{"texture": id, "sprite": id}`, those to files with input actions
+/// `{"input_actions": id}`, and those to one of these actions also have its id as `action`.
 /// </remarks>
 internal sealed class ScriptField
 {
@@ -72,6 +74,11 @@ internal sealed class ScriptField
             _ when type == typeof(Vector2) => "vector2",
             _ when type == typeof(Vector3) => "vector3",
             _ when type == typeof(Color) => "color",
+            _ when type == typeof(LayerMask) => "layer_mask",
+            _ when type == typeof(Sprite) => "sprite",
+            _ when type == typeof(Font) => "font",
+            _ when type == typeof(InputActionAsset) => "input_actions",
+            _ when type == typeof(InputActionReference) => "input_action",
             _ => null,
         };
     }
@@ -155,9 +162,14 @@ internal sealed class ScriptField
             // Every object can be used.
             return;
         }
-        if (Type.GetCustomAttribute<NativeComponentAttribute>() is { } native)
+        if (Type.IsSubclassOf(typeof(NativeComponent)))
         {
-            writer.WriteString("component", native.Id);
+            writer.WriteStartArray("components");
+            foreach (Type component in ComponentTypes.Matching(Type))
+            {
+                writer.WriteStringValue(component.GetCustomAttribute<NativeComponentAttribute>()?.Id);
+            }
+            writer.WriteEndArray();
             return;
         }
         writer.WriteStartArray("scripts");
@@ -210,13 +222,40 @@ internal sealed class ScriptField
                 WriteNumber(writer, color.g);
                 writer.WritePropertyName("b");
                 WriteNumber(writer, color.b);
+                writer.WritePropertyName("a");
+                WriteNumber(writer, color.a);
                 writer.WriteEndObject();
+                break;
+            case LayerMask mask:
+                writer.WriteNumberValue(mask.value);
                 break;
             case GameObject gameObject when gameObject != null:
                 WriteReference(writer, gameObject);
                 break;
             case Component component when component != null && component.Owner is { } owner:
                 WriteReference(writer, owner);
+                break;
+            case Sprite sprite:
+                writer.WriteStartObject();
+                writer.WriteNumber("texture", sprite.Id.Texture);
+                writer.WriteNumber("sprite", sprite.Id.Sprite);
+                writer.WriteEndObject();
+                break;
+            case Font font:
+                writer.WriteStartObject();
+                writer.WriteNumber("font", font.Id);
+                writer.WriteEndObject();
+                break;
+            case InputActionAsset asset:
+                writer.WriteStartObject();
+                writer.WriteNumber("input_actions", asset.Id);
+                writer.WriteEndObject();
+                break;
+            case InputActionReference reference:
+                writer.WriteStartObject();
+                writer.WriteNumber("input_actions", reference.asset.Id);
+                writer.WriteString("action", reference.ActionId);
+                writer.WriteEndObject();
                 break;
             case null when kind == "text":
                 writer.WriteStringValue("");
@@ -254,10 +293,24 @@ internal sealed class ScriptField
         "text" => json.GetString(),
         "vector2" => new Vector2(json[0].GetSingle(), json[1].GetSingle()),
         "vector3" => new Vector3(json[0].GetSingle(), json[1].GetSingle(), json[2].GetSingle()),
+        "layer_mask" => (LayerMask)json.GetInt32(),
         "color" => new Color(
             json.GetProperty("r").GetSingle(),
             json.GetProperty("g").GetSingle(),
-            json.GetProperty("b").GetSingle()),
+            json.GetProperty("b").GetSingle(),
+            json.TryGetProperty("a", out JsonElement alpha) ? alpha.GetSingle() : 1f),
+        "sprite" => json.ValueKind == JsonValueKind.Null
+            ? null
+            : new Sprite(new SpriteId(json.GetProperty("texture").GetUInt64(), json.GetProperty("sprite").GetUInt64())),
+        "font" => json.ValueKind == JsonValueKind.Null ? null : new Font(json.GetProperty("font").GetUInt64()),
+        "input_actions" => json.ValueKind == JsonValueKind.Null
+            ? null
+            : InputTable.Asset(json.GetProperty("input_actions").GetUInt64()),
+        "input_action" => json.ValueKind == JsonValueKind.Null
+            ? null
+            : new InputActionReference(
+                InputTable.Asset(json.GetProperty("input_actions").GetUInt64()),
+                json.GetProperty("action").GetString() ?? ""),
         _ => json.ValueKind == JsonValueKind.Null ? null : FindReference(json.GetProperty("object").GetUInt64()),
     };
 

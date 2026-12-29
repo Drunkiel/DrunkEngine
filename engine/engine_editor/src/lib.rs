@@ -32,7 +32,7 @@ pub use extension::{EditorExtension, EditorRegistrar};
 pub use manager::{DetachedHost, WindowError, WindowManager};
 pub use object_menu::object_menu;
 pub use registry::{RegistryError, WindowRegistry};
-pub use scene_editor::{PlayState, SceneEditor};
+pub use scene_editor::{PhysicsStats, PlayState, SceneEditor};
 pub use settings::{SettingsPage, SettingsRegistry};
 pub use window::{EditorWindow, HostId, Placement, WindowDescriptor, WindowInstanceId};
 
@@ -40,4 +40,6 @@ pub use window::{EditorWindow, HostId, Placement, WindowDescriptor, WindowInstan
 pub use egui;
 pub use engine_project;
 pub use engine_scene;
+pub use engine_scene::engine_assets;
 pub use engine_scripting;
+pub use engine_scripting::engine_input;

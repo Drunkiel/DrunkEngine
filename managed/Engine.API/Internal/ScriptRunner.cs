@@ -44,11 +44,16 @@ internal static class ScriptRunner
         // The editor may have changed which objects are active, or removed some.
         RemoveMissingObjects();
         RefreshActive();
+        // Before Start, so that it sees which actions are enabled.
+        PlayerInputs.Update();
         int count = scripts.Count;
         for (int i = 0; i < count; i++)
         {
             StartIfNeeded(scripts[i]);
         }
+        InputTable.Dispatch();
+        UiDispatcher.Dispatch();
+        InputActionRebindingExtensions.Update();
     }
 
     internal static void FixedUpdate()
@@ -57,6 +62,32 @@ internal static class ScriptRunner
         Time.deltaTime = Time.fixedDeltaTime;
         ForEachRunning(state => state.FixedUpdate);
         AdvanceCoroutines(CoroutineStep.FixedUpdate);
+        Time.deltaTime = deltaTime;
+    }
+
+    /// <summary>Calls OnCollisionEnter and similar methods for everything that happened
+    /// in a step.</summary>
+    internal static void SendCollisions(ReadOnlySpan<CollisionMessage> messages)
+    {
+        float deltaTime = Time.deltaTime;
+        Time.deltaTime = Time.fixedDeltaTime;
+        foreach (CollisionMessage message in messages)
+        {
+            // Earlier messages can have removed the objects.
+            if (ObjectTable.Get(message.Receiver) is not { } receiver || !Native.Exists(message.Other))
+            {
+                continue;
+            }
+            int count = receiver.Scripts.Count;
+            for (int i = 0; i < count && i < receiver.Scripts.Count; i++)
+            {
+                if (receiver.Scripts[i].State is { IsActive: true, Collisions: { } methods } && methods[message.Kind] is { } method)
+                {
+                    CollisionMessage copy = message;
+                    Guard(() => method(copy));
+                }
+            }
+        }
         Time.deltaTime = deltaTime;
     }
 
@@ -105,6 +136,11 @@ internal static class ScriptRunner
         missingClasses.Clear();
         knownRevision = null;
         ObjectTable.Clear();
+        InputTable.Clear();
+        PlayerInputs.Clear();
+        UiDispatcher.Clear();
+        PlayerPrefs.Save();
+        PlayerPrefs.Clear();
     }
 
     private static void ForEachRunning(Func<ScriptState, Action?> method)
@@ -516,7 +552,7 @@ internal static class ScriptRunner
     }
 
     /// <summary>An exception in one script must not stop the others or the engine.</summary>
-    private static bool Guard(Action action)
+    internal static bool Guard(Action action)
     {
         try
         {

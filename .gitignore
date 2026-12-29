@@ -92,6 +92,8 @@ credentials/
 .claude/plans/
 .claude/statsig/
 .claude/cache/
+/Claude outputs
+/test_projects
 
 # Claude-generated temporary files
 CLAUDE.local.md

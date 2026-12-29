@@ -48,16 +48,31 @@ enum Handle {
 
 struct Drag {
     handle: Handle,
-    object: ObjectId,
-    /// The transform relative to the parent, and the world matrix of the parent.
-    start: Transform,
-    parent: Mat4,
+    objects: Vec<DraggedObject>,
+    /// The middle of the objects, where the handles are.
     origin: Vec3,
     axes: [Vec3; 3],
     /// Value under the pointer when the drag started. Its meaning depends on the
     /// tool.
     grabbed: Vec3,
     start_pointer: Pos2,
+}
+
+struct DraggedObject {
+    id: ObjectId,
+    /// The transform relative to the parent, and the world matrix of the parent.
+    start: Transform,
+    parent: Mat4,
+}
+
+/// What dragging a handle does to every object.
+enum Change {
+    /// In the world.
+    Move(Vec3),
+    /// Around the middle of the objects.
+    Rotate(Quat),
+    /// Factors for the axes of the objects, and the step to round the result to.
+    Scale(Vec3, f32),
 }
 
 /// How the picture relates to the world.
@@ -111,31 +126,43 @@ pub struct Pointer {
 }
 
 impl Gizmo {
-    /// Draws the handles and changes the object. Returns whether the gizmo uses the
+    /// Draws the handles in the middle of the objects and changes them. None of them may
+    /// be below another one. The handles have the rotation of `active`. Returns whether the gizmo uses the
     /// pointer, so that a click should not select anything.
     pub fn show(
         &mut self,
         painter: &Painter,
         info: &ViewInfo,
         scene: &mut Scene,
-        object: ObjectId,
+        objects: &[ObjectId],
+        active: ObjectId,
         pointer: &Pointer,
     ) -> bool {
         let tool = self.tool;
-        if !pointer.down || self.drag.as_ref().is_some_and(|drag| drag.object != object) {
+        let has_other_objects = |drag: &Drag| {
+            !drag
+                .objects
+                .iter()
+                .map(|o| o.id)
+                .eq(objects.iter().copied())
+        };
+        if !pointer.down || self.drag.as_ref().is_some_and(has_other_objects) {
             self.drag = None;
         }
-        if tool == Tool::View {
+        if tool == Tool::View || objects.is_empty() {
             return false;
         }
-        let matrix = scene.world_matrix(object);
-        let origin = matrix.transform_point3(Vec3::ZERO);
+        let sum: Vec3 = objects
+            .iter()
+            .map(|id| scene.world_matrix(*id).w_axis.truncate())
+            .sum();
+        let origin = sum / objects.len() as f32;
         let depth = info.depth(origin);
         if depth <= 1e-3 {
             return false;
         }
         let length = SIZE * info.units_per_point * depth;
-        let (_, rotation, _) = matrix.to_scale_rotation_translation();
+        let (_, rotation, _) = scene.world_matrix(active).to_scale_rotation_translation();
         // Scale always follows the axes of the object, because anything else would
         // need shear.
         let axes = if self.use_local_axes || tool == Tool::Scale {
@@ -153,16 +180,19 @@ impl Gizmo {
         if pointer.pressed
             && self.drag.is_none()
             && let (Some(handle), Some(position)) = (hovered, pointer.position)
-            && let Some(start) = scene.component::<Transform>(object).copied()
         {
-            let parent = scene
-                .parent(object)
-                .map_or(Mat4::IDENTITY, |parent| scene.world_matrix(parent));
+            let start = |id: &ObjectId| {
+                Some(DraggedObject {
+                    id: *id,
+                    start: *scene.component::<Transform>(*id)?,
+                    parent: scene
+                        .parent(*id)
+                        .map_or(Mat4::IDENTITY, |parent| scene.world_matrix(parent)),
+                })
+            };
             let mut drag = Drag {
                 handle,
-                object,
-                start,
-                parent,
+                objects: objects.iter().filter_map(start).collect(),
                 origin,
                 axes,
                 grabbed: Vec3::ZERO,
@@ -174,10 +204,15 @@ impl Gizmo {
             }
         }
         if let (Some(drag), Some(position)) = (&self.drag, pointer.position)
-            && let Some(transform) = drag.apply(tool, info, position, pointer.snap)
-            && scene.component::<Transform>(object) != Some(&transform)
+            && let Some(change) = drag.change(tool, info, position, pointer.snap)
         {
-            scene.edit_component(object, |value: &mut Transform| *value = transform);
+            for object in &drag.objects {
+                if let Some(transform) = object.apply(&change, drag.origin)
+                    && scene.component::<Transform>(object.id) != Some(&transform)
+                {
+                    scene.edit_component(object.id, |value: &mut Transform| *value = transform);
+                }
+            }
         }
 
         paint(painter, info, tool, origin, axes, length, hovered);
@@ -212,9 +247,9 @@ impl Drag {
         }
     }
 
-    fn apply(&self, tool: Tool, info: &ViewInfo, pointer: Pos2, snap: bool) -> Option<Transform> {
+    fn change(&self, tool: Tool, info: &ViewInfo, pointer: Pos2, snap: bool) -> Option<Change> {
         let value = self.value(tool, info, pointer)?;
-        let mut result = self.start;
+        let step = if snap { SNAP_SCALE } else { 0.001 };
         match (tool, self.handle) {
             (Tool::Move, _) => {
                 let mut offset = value - self.grabbed;
@@ -225,16 +260,7 @@ impl Drag {
                         .into_iter()
                         .sum();
                 }
-                if self.parent.determinant().abs() < 1e-12 {
-                    return None;
-                }
-                let position = self.parent.inverse().transform_point3(self.origin + offset);
-                // Only change the axes that moved, so that typed values stay exact.
-                for i in 0..3 {
-                    if (position[i] - self.start.position[i]).abs() > 1e-5 {
-                        result.position[i] = snapped(position[i], 0.001);
-                    }
-                }
+                Some(Change::Move(offset))
             }
             (Tool::Rotate, Handle::Axis(axis)) => {
                 let axis = self.axes[axis];
@@ -243,10 +269,7 @@ impl Drag {
                 if snap {
                     angle = snapped(angle.to_degrees(), SNAP_ANGLE).to_radians();
                 }
-                let (_, parent, _) = self.parent.to_scale_rotation_translation();
-                let rotation = parent * self.start.quaternion();
-                let rotated = Quat::from_axis_angle(axis, angle) * rotation;
-                result.set_quaternion(parent.inverse() * rotated);
+                Some(Change::Rotate(Quat::from_axis_angle(axis, angle)))
             }
             (Tool::Scale, Handle::Axis(axis)) => {
                 let direction = self.axes[axis];
@@ -254,17 +277,54 @@ impl Drag {
                 if grabbed.abs() < 1e-6 {
                     return None;
                 }
-                let scale = self.start.scale[axis] * value.dot(direction) / grabbed;
-                let step = if snap { SNAP_SCALE } else { 0.001 };
-                result.scale[axis] = snapped(scale, step);
+                let mut factors = Vec3::ONE;
+                factors[axis] = value.dot(direction) / grabbed;
+                Some(Change::Scale(factors, step))
             }
             (Tool::Scale, Handle::Center) => {
                 let moved = pointer - self.start_pointer;
                 let factor = 1.0 + (moved.x - moved.y) / 100.0;
-                let step = if snap { SNAP_SCALE } else { 0.001 };
-                result.scale = self.start.scale.map(|scale| snapped(scale * factor, step));
+                Some(Change::Scale(Vec3::splat(factor), step))
             }
-            _ => return None,
+            _ => None,
+        }
+    }
+}
+
+impl DraggedObject {
+    /// `None` if the object cannot follow, because its parent has no size.
+    fn apply(&self, change: &Change, center: Vec3) -> Option<Transform> {
+        let mut result = self.start;
+        let origin = self.parent.transform_point3(self.start.position);
+        let mut move_to = |position: Vec3| {
+            if self.parent.determinant().abs() < 1e-12 {
+                return None;
+            }
+            let position = self.parent.inverse().transform_point3(position);
+            // Only change the axes that moved, so that typed values stay exact.
+            for i in 0..3 {
+                if (position[i] - self.start.position[i]).abs() > 1e-4 {
+                    result.position[i] = snapped(position[i], 0.001);
+                }
+            }
+            Some(())
+        };
+        match change {
+            Change::Move(offset) => move_to(origin + *offset)?,
+            Change::Rotate(change) => {
+                move_to(center + *change * (origin - center))?;
+                let (_, parent, _) = self.parent.to_scale_rotation_translation();
+                let rotation = parent * self.start.quaternion();
+                result.set_quaternion(parent.inverse() * *change * rotation);
+            }
+            Change::Scale(factors, step) => {
+                for i in 0..3 {
+                    // Only the axes that are dragged, so that the others stay exact.
+                    if factors[i] != 1.0 {
+                        result.scale[i] = snapped(self.start.scale[i] * factors[i], *step);
+                    }
+                }
+            }
         }
         Some(result)
     }
@@ -456,7 +516,7 @@ mod tests {
     }
 
     /// Presses at the first position and moves to the second one.
-    fn drag(scene: &mut Scene, object: ObjectId, tool: Tool, from: Pos2, to: Pos2, snap: bool) {
+    fn drag(scene: &mut Scene, objects: &[ObjectId], tool: Tool, from: Pos2, to: Pos2, snap: bool) {
         let painter = Painter::new(Context::default(), LayerId::background(), info().rect);
         let mut gizmo = Gizmo {
             tool,
@@ -469,7 +529,7 @@ mod tests {
                 down: true,
                 snap,
             };
-            assert!(gizmo.show(&painter, &info(), scene, object, &pointer));
+            assert!(gizmo.show(&painter, &info(), scene, objects, objects[0], &pointer));
         }
     }
 
@@ -484,7 +544,7 @@ mod tests {
         let (mut scene, object) = scene();
         let from = info().project(vec3(0.6, 0.0, 0.0)).unwrap();
         let to = info().project(vec3(2.6, 0.7, 0.0)).unwrap();
-        drag(&mut scene, object, Tool::Move, from, to, false);
+        drag(&mut scene, &[object], Tool::Move, from, to, false);
         let position = scene.component::<Transform>(object).unwrap().position;
         assert!(
             position.abs_diff_eq(vec3(2.0, 0.0, 0.0), 0.002),
@@ -504,7 +564,7 @@ mod tests {
         let child = scene.create("child", Some(parent));
         let from = info().project(vec3(0.6, 0.0, 0.0)).unwrap();
         let to = info().project(vec3(1.6, 0.0, 0.0)).unwrap();
-        drag(&mut scene, child, Tool::Move, from, to, false);
+        drag(&mut scene, &[child], Tool::Move, from, to, false);
         let world = scene.world_matrix(child).transform_point3(Vec3::ZERO);
         assert!(world.abs_diff_eq(vec3(1.0, 0.0, 0.0), 0.005), "{world}");
     }
@@ -517,7 +577,7 @@ mod tests {
         let side = length * std::f32::consts::FRAC_1_SQRT_2;
         let from = info().project(vec3(side, side, 0.0)).unwrap();
         let to = info().project(vec3(-side, side, 0.0)).unwrap();
-        drag(&mut scene, object, Tool::Rotate, from, to, true);
+        drag(&mut scene, &[object], Tool::Rotate, from, to, true);
         let rotation = scene.component::<Transform>(object).unwrap().rotation;
         assert!(
             rotation.abs_diff_eq(vec3(0.0, 0.0, 90.0), 0.01),
@@ -527,8 +587,35 @@ mod tests {
         let (mut scene, object) = self::scene();
         let from = info().project(vec3(0.0, 0.5, 0.0)).unwrap();
         let to = info().project(vec3(0.0, 1.0, 0.0)).unwrap();
-        drag(&mut scene, object, Tool::Scale, from, to, true);
+        drag(&mut scene, &[object], Tool::Scale, from, to, true);
         let scale = scene.component::<Transform>(object).unwrap().scale;
         assert_eq!(scale, vec3(1.0, 2.0, 1.0));
+    }
+
+    #[test]
+    fn several_objects_turn_around_their_middle() {
+        let (mut scene, left) = scene();
+        let right = scene.create("right", None);
+        for (id, x) in [(left, -1.0), (right, 1.0)] {
+            scene.edit_component(id, |t: &mut Transform| t.position.x = x);
+        }
+        let length = SIZE * info().units_per_point * 10.0;
+        let side = length * std::f32::consts::FRAC_1_SQRT_2;
+        let from = info().project(vec3(side, side, 0.0)).unwrap();
+        let to = info().project(vec3(-side, side, 0.0)).unwrap();
+        drag(&mut scene, &[left, right], Tool::Rotate, from, to, true);
+        for (id, y) in [(left, -1.0), (right, 1.0)] {
+            let transform = scene.component::<Transform>(id).unwrap();
+            assert!(transform.position.abs_diff_eq(vec3(0.0, y, 0.0), 0.002));
+            assert!((transform.rotation.z - 90.0).abs() < 0.01);
+        }
+
+        let from = info().project(vec3(0.6, 0.0, 0.0)).unwrap();
+        let to = info().project(vec3(1.6, 0.0, 0.0)).unwrap();
+        drag(&mut scene, &[left, right], Tool::Move, from, to, false);
+        for id in [left, right] {
+            let position = scene.component::<Transform>(id).unwrap().position;
+            assert!((position.x - 1.0).abs() < 0.003, "{position}");
+        }
     }
 }

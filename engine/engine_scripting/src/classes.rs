@@ -1,3 +1,4 @@
+use engine_physics::Messages;
 use engine_scene::{ObjectId, Scene};
 use serde::Deserialize;
 use serde_json::Value;
@@ -10,6 +11,33 @@ pub struct ScriptClass {
     pub fields: Vec<ScriptField>,
     /// Ids of components and names of classes that have to be added too.
     pub requires: Vec<String>,
+    /// Bits for the kinds of [`Messages`] that the class receives from physics.
+    messages: u32,
+    /// Those that buttons and other controls can call.
+    pub methods: Vec<ScriptMethod>,
+}
+
+/// A public method with at most one parameter.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ScriptMethod {
+    pub name: String,
+    pub parameter: MethodParameter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MethodParameter {
+    None,
+    Bool,
+    Integer,
+    Number,
+    Text,
+}
+
+impl ScriptClass {
+    pub fn messages(&self) -> Messages {
+        Messages::from_bits(self.messages)
+    }
 }
 
 /// The type of a field, as far as the Inspector is concerned.
@@ -23,9 +51,17 @@ pub enum FieldKind {
     Vector2,
     Vector3,
     Color,
+    /// One bit for every layer.
+    LayerMask,
     Enum,
     /// A game object or one of its components.
     Object,
+    Sprite,
+    Font,
+    /// A file with input actions.
+    InputActions,
+    /// One of the actions in such a file.
+    InputAction,
 }
 
 /// A field that is shown in the Inspector and saved with the scene.
@@ -44,8 +80,8 @@ pub struct ScriptField {
     /// For objects, the name of the expected class.
     #[serde(default)]
     pub type_name: String,
-    /// The component that an object must have.
-    component: Option<String>,
+    /// Ids of components, one of which an object must have.
+    components: Option<Vec<String>>,
     /// Classes of scripts, one of which an object must have.
     scripts: Option<Vec<String>>,
 }
@@ -53,14 +89,15 @@ pub struct ScriptField {
 impl ScriptField {
     /// Whether the field can refer to this object.
     pub fn accepts(&self, scene: &Scene, id: ObjectId) -> bool {
-        self.component
-            .as_ref()
-            .is_none_or(|component| scene.has_component(id, component))
-            && self.scripts.as_ref().is_none_or(|classes| {
-                scene
-                    .scripts(id)
-                    .iter()
-                    .any(|script| classes.contains(&script.class))
-            })
+        self.components.as_ref().is_none_or(|components| {
+            components
+                .iter()
+                .any(|component| scene.has_component(id, component))
+        }) && self.scripts.as_ref().is_none_or(|classes| {
+            scene
+                .scripts(id)
+                .iter()
+                .any(|script| classes.contains(&script.class))
+        })
     }
 }

@@ -2,7 +2,7 @@ namespace Engine;
 
 /// <summary>Keys and mouse buttons.</summary>
 // The engine refers to keys by number: keep this in the order of KEYS in
-// engine_scripting/src/input.rs.
+// engine_input/src/keys.rs.
 public enum KeyCode
 {
     None,

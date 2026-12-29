@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 
 namespace Engine.Internal;
@@ -14,11 +15,15 @@ internal sealed class ScriptType
 
     private readonly MethodInfo? start;
     private readonly MethodInfo?[] messages;
+    private readonly CollisionMethod?[] collisions;
+
+    private readonly Dictionary<string, MethodInfo?> inputMethods = [];
 
     private ScriptType(Type type)
     {
         Type = type;
         messages = Array.ConvertAll(Enum.GetNames<Message>(), name => FindMethod(type, name, typeof(void)));
+        collisions = [.. Enumerable.Range(0, CollisionMethod.Names.Length).Select(kind => CollisionMethod.Find(type, kind))];
         start = FindMethod(type, "Start", typeof(void)) ?? FindMethod(type, "Start", typeof(IEnumerator));
         Fields = ScriptField.Collect(type);
     }
@@ -27,11 +32,31 @@ internal sealed class ScriptType
     internal string Name => Type.FullName!;
     internal ScriptField[] Fields { get; }
 
+    /// <summary>One bit for every kind of collision message that the class
+    /// receives.</summary>
+    internal int CollisionMessages
+    {
+        get
+        {
+            int bits = 0;
+            for (int kind = 0; kind < collisions.Length; kind++)
+            {
+                bits |= collisions[kind] != null ? 1 << kind : 0;
+            }
+            return bits;
+        }
+    }
+
+    /// <summary>Null if the class does not receive any.</summary>
+    internal Action<CollisionMessage>?[]? BindCollisions(MonoBehaviour script) =>
+        CollisionMessages == 0 ? null : Array.ConvertAll(collisions, method => method?.Bind(script));
+
     internal static IEnumerable<ScriptType> All => byName.Values;
 
     /// <summary>Makes the scripts of the game known by their names.</summary>
     internal static void Register(Assembly assembly)
     {
+        ComponentTypes.Register(assembly);
         foreach (Type type in assembly.GetTypes())
         {
             if (typeof(MonoBehaviour).IsAssignableFrom(type) && !type.IsAbstract && !type.ContainsGenericParameters)
@@ -78,6 +103,85 @@ internal sealed class ScriptType
         return start.CreateDelegate<Func<IEnumerator>>(script)();
     }
 
+    /// <summary>Calls a method such as `OnJump`, with the value if it has a parameter for
+    /// it.</summary>
+    internal void CallInput(MonoBehaviour script, string name, Func<Type, object?> argument)
+    {
+        if (!inputMethods.TryGetValue(name, out MethodInfo? method))
+        {
+            method = FindInputMethod(name);
+            inputMethods.Add(name, method);
+        }
+        if (method == null)
+        {
+            return;
+        }
+        ParameterInfo[] parameters = method.GetParameters();
+        object?[] arguments = parameters.Length == 0 ? [] : [argument(parameters[0].ParameterType)];
+        method.Invoke(script, BindingFlags.DoNotWrapExceptions, null, arguments, null);
+    }
+
+    private MethodInfo? FindInputMethod(string name)
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        for (Type? current = Type; current != null && current != typeof(MonoBehaviour); current = current.BaseType)
+        {
+            foreach (MethodInfo method in current.GetMethods(flags))
+            {
+                ParameterInfo[] parameters = method.GetParameters();
+                if (method.Name == name
+                    && (parameters.Length == 0
+                        || (parameters.Length == 1 && PlayerInputs.IsArgument(parameters[0].ParameterType))))
+                {
+                    return method;
+                }
+            }
+        }
+        return null;
+    }
+
+    /// <summary>The public methods that a button can call: those without a result and with
+    /// at most one parameter of a simple type.</summary>
+    internal IEnumerable<(MethodInfo Method, string Parameter)> EventMethods()
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly;
+        var names = new HashSet<string>();
+        for (Type? current = Type; current != null && current != typeof(MonoBehaviour); current = current.BaseType)
+        {
+            foreach (MethodInfo method in current.GetMethods(flags))
+            {
+                ParameterInfo[] parameters = method.GetParameters();
+                if (method.ReturnType != typeof(void) || method.IsGenericMethod || parameters.Length > 1)
+                {
+                    continue;
+                }
+                string? parameter = parameters.Length == 0 ? "none" : ParameterKind(parameters[0].ParameterType);
+                if (parameter != null && names.Add(method.Name + "/" + parameter))
+                {
+                    yield return (method, parameter);
+                }
+            }
+        }
+    }
+
+    /// <summary>Must match `MethodParameter` in engine_scripting/src/classes.rs.</summary>
+    private static string? ParameterKind(Type type)
+    {
+        if (type == typeof(bool))
+        {
+            return "bool";
+        }
+        if (type == typeof(int))
+        {
+            return "integer";
+        }
+        if (type == typeof(float))
+        {
+            return "number";
+        }
+        return type == typeof(string) ? "text" : null;
+    }
+
     /// <summary>Private methods of base classes count too, the most derived one wins.</summary>
     private static MethodInfo? FindMethod(Type type, string name, Type returnType)
     {
@@ -116,6 +220,9 @@ internal sealed class ScriptState(ScriptType type, MonoBehaviour script)
     internal Action? FixedUpdate { get; } = type.Bind(Message.FixedUpdate, script);
     internal Action? Update { get; } = type.Bind(Message.Update, script);
     internal Action? LateUpdate { get; } = type.Bind(Message.LateUpdate, script);
+
+    /// <summary>By the kind of the message.</summary>
+    internal Action<CollisionMessage>?[]? Collisions { get; } = type.BindCollisions(script);
 
     internal bool IsAwake { get; set; }
     internal bool IsStarted { get; set; }

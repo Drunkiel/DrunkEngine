@@ -8,7 +8,11 @@ use std::{
 
 use engine_scene::ComponentRegistry;
 
-use crate::{bindings, dotnet, managed};
+use crate::{
+    bindings, dotnet,
+    input_class::{self, InputAsset},
+    managed,
+};
 
 const PROJECT_FILE: &str = "Scripts.csproj";
 const ASSETS_FOLDER: &str = "Assets";
@@ -63,7 +67,11 @@ impl ScriptProject {
     }
 
     /// Writes what is needed to compile the scripts, here or in an IDE.
-    pub fn write_files(&self, registry: &ComponentRegistry) -> io::Result<()> {
+    pub fn write_files(
+        &self,
+        registry: &ComponentRegistry,
+        input: &[InputAsset],
+    ) -> io::Result<()> {
         for (name, content) in managed::FILES {
             write_if_different(&self.engine_folder().join(name), content)?;
         }
@@ -73,6 +81,22 @@ impl ScriptProject {
                 .join(LIBRARY_FOLDER)
                 .join("Generated/Components.cs"),
             bindings::generate(registry).as_bytes(),
+        )?;
+        let sources: Vec<_> = self
+            .sources()
+            .iter()
+            .filter_map(|(path, ..)| fs::read_to_string(path).ok())
+            .collect();
+        let is_used = |name: &str| {
+            let mut sources = sources.iter();
+            sources.any(|source| input_class::declares_class(source, name))
+        };
+        write_if_different(
+            &self
+                .root
+                .join(LIBRARY_FOLDER)
+                .join("Generated/InputActions.cs"),
+            input_class::generate(input, is_used).as_bytes(),
         )?;
         write_if_different(&self.root.join(PROJECT_FILE), project_file().as_bytes())?;
         let ignore = self.root.join(".gitignore");
@@ -102,7 +126,12 @@ impl ScriptProject {
         let success = output.status.success();
         if !success && !messages.iter().any(|message| message.is_error) {
             let details = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("{}\n{}", text.trim(), details.trim()));
+            let status = output.status;
+            return Err(format!(
+                "dotnet has failed ({status})\n{}\n{}",
+                text.trim(),
+                details.trim()
+            ));
         }
         Ok(BuildResult { success, messages })
     }

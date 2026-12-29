@@ -639,6 +639,7 @@ mod tests {
                 project: None,
                 scene: &mut self.scene,
                 viewports: &mut Vec::new(),
+                render_stats: &std::collections::BTreeMap::new(),
             };
             f(&mut self.manager, &self.registry, &mut services)
         }

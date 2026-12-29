@@ -34,7 +34,7 @@ internal struct KeySet
     public readonly bool Contains(int key) => ((key < 64 ? Low >> key : High >> (key - 64)) & 1) != 0;
 }
 
-/// <summary>Must match `InputState` in engine_scripting/src/input.rs.</summary>
+/// <summary>Must match `InputState` in engine_input/src/keys.rs.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct InputState
 {
@@ -49,6 +49,84 @@ internal struct InputState
     public float ScrollY;
     public float ScreenWidth;
     public float ScreenHeight;
+}
+
+/// <summary>Must match `ActionData` in engine_input/src/actions.rs.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct ActionData
+{
+    public Vector2 Value;
+    public InputActionPhase Phase;
+    public ActionFlags Flags;
+}
+
+/// <summary>Must match the constants of `ActionData` in engine_input/src/actions.rs.</summary>
+[Flags]
+internal enum ActionFlags
+{
+    Enabled = 1,
+    Pressed = 1 << 1,
+    PressedThisFrame = 1 << 2,
+    ReleasedThisFrame = 1 << 3,
+    PerformedThisFrame = 1 << 4,
+}
+
+/// <summary>Must match `ActionEvent` in engine_input/src/actions.rs.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct ActionEvent
+{
+    public double Time;
+    public double StartTime;
+    public int Action;
+    public int Phase;
+    public Vector2 Value;
+    public int Interaction;
+    public int Padding;
+}
+
+/// <summary>Must match `GamepadState` in engine_input/src/system.rs.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct GamepadState
+{
+    public fixed float Values[18];
+    public uint PressedThisFrame;
+    public uint ReleasedThisFrame;
+}
+
+/// <summary>Must match `UiMessageKind` in engine_scene/src/ui/events.rs.</summary>
+internal enum UiMessageKind
+{
+    PointerEnter,
+    PointerExit,
+    PointerDown,
+    PointerUp,
+    BeginDrag,
+    Drag,
+    EndDrag,
+    Drop,
+    Scroll,
+    Select,
+    Deselect,
+    Submit,
+    Cancel,
+    Clicked,
+    ValueChanged,
+}
+
+/// <summary>Must match `UiMessage` in engine_scene/src/ui/events.rs.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct UiMessage
+{
+    public ulong Target;
+    public ulong Other;
+    public UiMessageKind Kind;
+    public int Button;
+    public Vector2 Position;
+    public Vector2 PressPosition;
+    public Vector2 Delta;
+    public Vector2 Scroll;
+    public int ClickCount;
+    public float Value;
 }
 
 /// <summary>
@@ -99,7 +177,44 @@ internal unsafe struct NativeFunctions
     public delegate* unmanaged<ulong, byte*, int, void> AddScript;
     public delegate* unmanaged<ulong, byte*, int, void> RemoveScript;
     public delegate* unmanaged<ulong, byte*, int, int, byte*, int, void> SetScript;
+
+    public delegate* unmanaged<ulong, int> GetLayer;
+    public delegate* unmanaged<ulong, int, void> SetLayer;
+    public delegate* unmanaged<byte*, int, int> FindLayer;
+    public delegate* unmanaged<int, int> GetLayerName;
+
+    public delegate* unmanaged<Vector3*, void> GetGravity;
+    public delegate* unmanaged<Vector3*, void> SetGravity;
+    public delegate* unmanaged<void> SyncTransforms;
+    public delegate* unmanaged<Vector3*, float, Vector3*, float, int, int, ColliderHit*, int> Cast;
+    public delegate* unmanaged<Vector3*, Vector3*, float, int, int, int> CastAll;
+    public delegate* unmanaged<Vector3*, Vector3*, Quaternion*, int, int, int> Overlap;
+
+    public delegate* unmanaged<ulong, ulong, int> GetSpriteName;
+    public delegate* unmanaged<ulong, ulong, Vector2*, void> GetSpriteSize;
+    public delegate* unmanaged<byte*, int, int, int> FindSprites;
+    public delegate* unmanaged<byte*, int, ulong> FindFont;
+
+    public delegate* unmanaged<int> GetInputAssets;
+    public delegate* unmanaged<int, int, void> SetActionEnabled;
+    public delegate* unmanaged<ulong, int, int, byte*, int, void> SetBindingOverride;
+    public delegate* unmanaged<byte*, int, int, int> GetControlName;
+    public delegate* unmanaged<int> GetUsedControls;
+    public delegate* unmanaged<int> GetLastDevice;
+    public delegate* unmanaged<int, GamepadState*, int> GetGamepad;
+    public delegate* unmanaged<int> GetPlayerInputs;
+    public delegate* unmanaged<ulong, int> GetPlayerInput;
+
+    public delegate* unmanaged<ulong, int> GetEventCalls;
+    public delegate* unmanaged<ulong> GetSelected;
+    public delegate* unmanaged<ulong, void> SetSelected;
+    public delegate* unmanaged<int> IsPointerOverUi;
+    public delegate* unmanaged<int, int> GetApplication;
 }
+
+/// <summary>Identifies a sprite of the project. No sprite if the texture is 0.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal readonly record struct SpriteId(ulong Texture, ulong Sprite);
 
 /// <summary>Calls into the engine with C# types.</summary>
 internal static unsafe class Native
@@ -328,6 +443,168 @@ internal static unsafe class Native
             functions.SetScript(id, pointer, text.Length, enabled ? 1 : 0, jsonPointer, values.Length);
         }
     }
+
+    // Layers
+
+    internal static int GetLayer(ulong id) => functions.GetLayer(id);
+    internal static void SetLayer(ulong id, int layer) => functions.SetLayer(id, layer);
+    internal static string GetLayerName(int layer) => TakeText(functions.GetLayerName(layer)) ?? "";
+
+    /// <summary>-1 if there is no layer with this name.</summary>
+    internal static int FindLayer(string name)
+    {
+        byte[] text = Encoding.UTF8.GetBytes(name);
+        fixed (byte* pointer = text)
+        {
+            return functions.FindLayer(pointer, text.Length);
+        }
+    }
+
+    // Physics
+
+    internal static Vector3 GetGravity()
+    {
+        Vector3 gravity = default;
+        functions.GetGravity(&gravity);
+        return gravity;
+    }
+
+    internal static void SetGravity(Vector3 gravity) => functions.SetGravity(&gravity);
+    internal static void SyncTransforms() => functions.SyncTransforms();
+
+    internal static bool Cast(
+        Vector3* origin, float radius, Vector3* direction, float maxDistance, int layers, bool includeTriggers, ColliderHit* hit) =>
+        functions.Cast(origin, radius, direction, maxDistance, layers, includeTriggers ? 1 : 0, hit) != 0;
+
+    internal static ColliderHit[] CastAll(Vector3* origin, Vector3* direction, float maxDistance, int layers, bool includeTriggers) =>
+        TakeHits(functions.CastAll(origin, direction, maxDistance, layers, includeTriggers ? 1 : 0));
+
+    internal static ColliderHit[] Overlap(Vector3* center, Vector3* size, Quaternion* rotation, int layers, bool includeTriggers) =>
+        TakeHits(functions.Overlap(center, size, rotation, layers, includeTriggers ? 1 : 0));
+
+    private static ColliderHit[] TakeHits(int count)
+    {
+        if (count <= 0)
+        {
+            return [];
+        }
+        var hits = new ColliderHit[count];
+        fixed (ColliderHit* pointer = hits)
+        {
+            functions.CopyResult((byte*)pointer);
+        }
+        return hits;
+    }
+
+    // Assets
+
+    internal static string GetSpriteName(SpriteId id) => TakeText(functions.GetSpriteName(id.Texture, id.Sprite)) ?? "";
+
+    /// <summary>Zero if the sprite does not exist.</summary>
+    internal static Vector2 GetSpriteSize(SpriteId id)
+    {
+        Vector2 size = default;
+        functions.GetSpriteSize(id.Texture, id.Sprite, &size);
+        return size;
+    }
+
+    internal static SpriteId[] FindSprites(string path, bool inFolders)
+    {
+        byte[] text = Encoding.UTF8.GetBytes(path);
+        int count;
+        fixed (byte* pointer = text)
+        {
+            count = functions.FindSprites(pointer, text.Length, inFolders ? 1 : 0);
+        }
+        if (count <= 0)
+        {
+            return [];
+        }
+        var ids = new SpriteId[count];
+        fixed (SpriteId* pointer = ids)
+        {
+            functions.CopyResult((byte*)pointer);
+        }
+        return ids;
+    }
+
+    /// <summary>0 if there is no such font.</summary>
+    internal static ulong FindFont(string path)
+    {
+        byte[] text = Encoding.UTF8.GetBytes(path);
+        fixed (byte* pointer = text)
+        {
+            return functions.FindFont(pointer, text.Length);
+        }
+    }
+
+    // Input
+
+    /// <summary>JSON, see `get_input_assets` in native.rs.</summary>
+    internal static byte[] GetInputAssets()
+    {
+        int length = functions.GetInputAssets();
+        return length < 0 ? "[]"u8.ToArray() : TakeResult(length);
+    }
+
+    internal static void SetActionEnabled(int action, bool enabled) => functions.SetActionEnabled(action, enabled ? 1 : 0);
+
+    /// <summary>Null uses the control in the file again.</summary>
+    internal static void SetBindingOverride(ulong asset, int map, int binding, string? path)
+    {
+        byte[] text = Encoding.UTF8.GetBytes(path ?? "");
+        fixed (byte* pointer = text)
+        {
+            functions.SetBindingOverride(asset, map, binding, pointer, path == null ? -1 : text.Length);
+        }
+    }
+
+    internal static string GetControlName(string path, bool withDevice)
+    {
+        byte[] text = Encoding.UTF8.GetBytes(path);
+        fixed (byte* pointer = text)
+        {
+            return TakeText(functions.GetControlName(pointer, text.Length, withDevice ? 1 : 0)) ?? "";
+        }
+    }
+
+    /// <summary>Paths of the controls that were used in this frame.</summary>
+    internal static string[] GetUsedControls() =>
+        (TakeText(functions.GetUsedControls()) ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries);
+
+    internal static string GetLastDevice() => TakeText(functions.GetLastDevice()) ?? "";
+
+    /// <summary>Returns the number of gamepads.</summary>
+    internal static int GetGamepad(int index, out GamepadState state)
+    {
+        GamepadState result = default;
+        int count = functions.GetGamepad(index, &result);
+        state = result;
+        return count;
+    }
+
+    internal static ulong[] GetPlayerInputs() => TakeIds(functions.GetPlayerInputs());
+
+    /// <summary>JSON, or null if there is no such component.</summary>
+    internal static string? GetPlayerInput(ulong id) => TakeText(functions.GetPlayerInput(id));
+
+    // User interfaces
+
+    /// <summary>JSON, or null if the object is no button, slider or toggle.</summary>
+    internal static string? GetEventCalls(ulong id) => TakeText(functions.GetEventCalls(id));
+
+    internal static ulong Selected
+    {
+        get => functions.GetSelected();
+        set => functions.SetSelected(value);
+    }
+
+    internal static bool IsPointerOverUi => functions.IsPointerOverUi() != 0;
+
+    // Application
+
+    internal static string CompanyName => TakeText(functions.GetApplication(0)) ?? "";
+    internal static string ProductName => TakeText(functions.GetApplication(1)) ?? "";
 }
 
 /// <summary>Values for a call of a component function, one after the other.</summary>

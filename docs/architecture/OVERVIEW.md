@@ -10,16 +10,21 @@ editor_app ──► editor_tools ───► engine_editor ──► engine_co
     └────────► engine_renderer         └─────► engine_project ◄────────┘
 ```
 
-`engine_editor` also uses `engine_scripting`, which runs C# and depends on
-`engine_scene` and `engine_project`. It uses `engine_scene` directly, `editor_app` uses
+`engine_editor` also uses `engine_scripting`, which runs C#, and `engine_physics`.
+Both depend on `engine_scene` and `engine_project`, and `engine_scripting` also on
+`engine_physics` and `engine_input`. `engine_input` uses only `engine_project`. `engine_scene` uses `engine_assets`, which uses `engine_project`.
+`engine_editor` uses `engine_scene` directly, `editor_app` uses
 `engine_editor` and `engine_core`, and `editor_tools` uses `engine_core`.
 `engine_editor` needs `engine_renderer` only for the description of viewports.
 
 | Crate | Responsibility | Must not |
 |---|---|---|
 | `engine_core` | Services for all modules | depend on UI or graphics |
-| `engine_scene` | Objects, components, scene files, meshes, what to draw | depend on UI or Vulkan |
+| `engine_assets` | Importing images, fonts and input actions, sprites, `.meta` files | depend on UI, Vulkan or scenes |
+| `engine_input` | Devices, input actions, gamepads | depend on UI, scenes or scripts |
+| `engine_scene` | Objects, components, scene files, meshes, layout and reactions of user interfaces, what to draw | depend on UI or Vulkan |
 | `engine_scripting` | Compiling and running C# scripts, access of scripts to the scene | depend on UI |
+| `engine_physics` | Simulation of the physics components, queries such as raycasts | show types of Rapier, depend on UI or scripts |
 | `engine_project` | Project files, assets and settings | contain UI code |
 | `engine_renderer` | All Vulkan code | know about editor windows or change scenes |
 | `engine_editor` | Window API, docking, menus, settings pages, theme, selection, undo, play mode | know specific tools, create OS windows or use Vulkan |
@@ -44,17 +49,24 @@ Every OS window is drawn on its own:
    interface with those textures, using Vulkan.
 6. `editor_app` creates or closes OS windows if the hosts have changed.
 
-While the game is playing, the editor also advances it before drawing:
+While the game is playing, one of the OS windows also advances it before drawing
+(see [0011](0011-frame-rate.md)):
 
-1. Scripts: new ones start, then FixedUpdate as often as needed, Update, coroutines.
-2. Systems written in Rust.
-3. Scripts: LateUpdate; then destroyed objects are removed.
+1. Input is read and turned into actions, then user interfaces react to it.
+2. New scripts start. Callbacks for input actions and events of user interfaces.
+3. As often as needed: FixedUpdate, a step of physics, then OnCollisionEnter and
+   similar methods.
+4. Physics shows its objects between the last two steps.
+5. Scripts: Update and coroutines.
+6. Systems written in Rust.
+7. Scripts: LateUpdate; then destroyed objects are removed.
 
 In the main window the editor also compiles changed scripts, and records
 changes for Undo once the user has finished them.
 
 The editor sleeps until there is input or egui asks for another frame. While the
-game is playing it draws continuously.
+game is playing it draws continuously, as fast as V-Sync and the frame rate limit of
+the project allow.
 
 ## Coordinates
 

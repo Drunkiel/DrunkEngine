@@ -5,9 +5,12 @@ use std::{
     sync::OnceLock,
 };
 
+use engine_input::{ActionData, ActionEvent, InputState};
+use engine_physics::CollisionMessage;
+use engine_scene::ui::events::UiMessage;
+
 use crate::{
     host,
-    input::InputState,
     native::{FUNCTIONS, NativeFunctions},
 };
 
@@ -19,6 +22,7 @@ struct ManagedFunctions {
     start: unsafe extern "C" fn(f32),
     begin_frame: unsafe extern "C" fn(*const FrameInfo),
     fixed_update: unsafe extern "C" fn(),
+    send_collisions: unsafe extern "C" fn(*const CollisionMessage, i32),
     update: unsafe extern "C" fn(),
     late_update: unsafe extern "C" fn(),
     stop: unsafe extern "C" fn(),
@@ -37,6 +41,14 @@ pub struct FrameInfo {
     pub fixed_delta: f32,
     pub padding: f32,
     pub input: InputState,
+    /// The lists are only valid during the call.
+    pub actions: *const ActionData,
+    pub action_events: *const ActionEvent,
+    pub ui_messages: *const UiMessage,
+    pub action_count: i32,
+    pub action_event_count: i32,
+    pub ui_message_count: i32,
+    pub end_padding: i32,
 }
 
 type InitializeFn =
@@ -95,13 +107,18 @@ impl Runtime {
     }
 
     pub fn begin_frame(self, info: &FrameInfo) {
-        // SAFETY: the reference is valid during the call.
+        // SAFETY: the reference and the lists are valid during the call.
         unsafe { (self.0.begin_frame)(info) }
     }
 
     pub fn fixed_update(self) {
         // SAFETY: takes no pointers.
         unsafe { (self.0.fixed_update)() }
+    }
+
+    pub fn send_collisions(self, messages: &[CollisionMessage]) {
+        // SAFETY: the messages are valid during the call.
+        unsafe { (self.0.send_collisions)(messages.as_ptr(), length(messages.len())) }
     }
 
     pub fn update(self) {
@@ -149,6 +166,6 @@ impl Runtime {
     }
 }
 
-fn length(length: usize) -> i32 {
+pub(crate) fn length(length: usize) -> i32 {
     i32::try_from(length).unwrap_or(i32::MAX)
 }

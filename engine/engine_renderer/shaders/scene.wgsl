@@ -87,6 +87,47 @@ fn line_fragment(in: LineFragment) -> @location(0) vec4f {
     return in.color;
 }
 
+@group(1) @binding(0) var sprite_texture: texture_2d<f32>;
+@group(1) @binding(1) var sprite_sampler: sampler;
+
+struct SpriteVertex {
+    @location(0) position: vec3f,
+    @location(1) uv: vec2f,
+    @location(2) color: vec4f,
+}
+
+struct SpriteFragment {
+    @builtin(position) clip_position: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) color: vec4f,
+}
+
+@vertex
+fn sprite_vertex(vertex: SpriteVertex) -> SpriteFragment {
+    return sprite(vertex, view.view_projection * vec4f(vertex.position, 1.0));
+}
+
+// Overlays are in clip space already.
+@vertex
+fn overlay_vertex(vertex: SpriteVertex) -> SpriteFragment {
+    return sprite(vertex, vec4f(vertex.position, 1.0));
+}
+
+fn sprite(vertex: SpriteVertex, position: vec4f) -> SpriteFragment {
+    var out: SpriteFragment;
+    out.clip_position = position;
+    out.uv = vertex.uv;
+    // Colors are multiplied by their alpha, like those of the textures. Otherwise the
+    // colors of invisible pixels would show at the edges of sprites.
+    out.color = vec4f(vertex.color.rgb * vertex.color.a, vertex.color.a);
+    return out;
+}
+
+@fragment
+fn sprite_fragment(in: SpriteFragment) -> @location(0) vec4f {
+    return textureSample(sprite_texture, sprite_sampler, in.uv) * in.color;
+}
+
 // The picture is stored as sRGB, so that eight bits are enough for dark colors.
 fn to_srgb(linear: vec3f) -> vec3f {
     let color = clamp(linear, vec3f(0.0), vec3f(1.0));

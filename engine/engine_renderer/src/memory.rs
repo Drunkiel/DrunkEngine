@@ -1,7 +1,8 @@
 //! Buffers and images, each with memory of its own.
 //!
 //! Vulkan allows only a few thousand allocations. That is plenty for the user
-//! interface and the built-in meshes, but loading models will need an allocator.
+//! interface, the built-in meshes and hundreds of images, but loading models will need
+//! an allocator.
 
 use std::{rc::Rc, slice};
 
@@ -103,7 +104,7 @@ pub(crate) struct Image {
     pub view: vk::ImageView,
     /// A view for reading the image in another format. Null if not requested.
     pub sampled_view: vk::ImageView,
-    raw: vk::Image,
+    pub raw: vk::Image,
     memory: vk::DeviceMemory,
     device: Rc<Device>,
 }

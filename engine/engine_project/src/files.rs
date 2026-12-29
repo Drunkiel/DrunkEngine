@@ -32,7 +32,7 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<(), ProjectErro
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder).map_err(|source| io_error(folder, source))?;
     }
-    let temporary = path.with_extension("json.tmp");
+    let temporary = path.with_extension("tmp~");
     fs::write(&temporary, text).map_err(|source| io_error(&temporary, source))?;
     fs::rename(&temporary, path).map_err(|source| io_error(path, source))
 }

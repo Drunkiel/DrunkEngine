@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
-use bevy_ecs::component::Component;
+use bevy_ecs::{component::Component, entity::Entity, world::World};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::{ObjectId, Scene};
+use crate::{ObjectId, Scene, StructureChanges};
 
 /// The key of the object that stands for a reference to a game object.
 const REFERENCE: &str = "object";
@@ -28,6 +28,13 @@ fn enabled_by_default() -> bool {
 /// The scripts of an object, in the order they were added.
 #[derive(Component, Clone, Default)]
 pub(crate) struct Scripts(pub Vec<ScriptData>);
+
+/// For systems, which have no [`Scene`].
+pub fn scripts_of(world: &World, entity: Entity) -> &[ScriptData] {
+    world
+        .get::<Scripts>(entity)
+        .map_or(&[], |scripts| &scripts.0)
+}
 
 /// The value of a field that refers to an object or one of its components.
 pub fn object_reference(id: ObjectId) -> Value {
@@ -83,6 +90,7 @@ impl Scene {
             .get_mut()
             .0
             .push(script);
+        StructureChanges::add(self.world_mut(), entity);
     }
 
     pub fn remove_script(&mut self, id: ObjectId, class: &str) {
@@ -90,6 +98,7 @@ impl Scene {
         self.edit_component(id, |scripts: &mut Scripts| {
             scripts.0.retain(|script| script.class != class);
         });
+        self.structure_changed(id);
     }
 
     /// Returns `None` if the object does not have the script. The class must not be

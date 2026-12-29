@@ -15,6 +15,7 @@ internal unsafe struct ManagedFunctions
     public delegate* unmanaged<float, void> Start;
     public delegate* unmanaged<FrameInfo*, void> BeginFrame;
     public delegate* unmanaged<void> FixedUpdate;
+    public delegate* unmanaged<CollisionMessage*, int, void> SendCollisions;
     public delegate* unmanaged<void> Update;
     public delegate* unmanaged<void> LateUpdate;
     public delegate* unmanaged<void> Stop;
@@ -25,7 +26,7 @@ internal unsafe struct ManagedFunctions
 
 /// <summary>Must match `FrameInfo` in engine_scripting/src/runtime.rs.</summary>
 [StructLayout(LayoutKind.Sequential)]
-internal struct FrameInfo
+internal unsafe struct FrameInfo
 {
     public double Time;
     public float DeltaTime;
@@ -33,6 +34,13 @@ internal struct FrameInfo
     public float FixedDeltaTime;
     public float Padding;
     public InputState Input;
+    public ActionData* Actions;
+    public ActionEvent* ActionEvents;
+    public UiMessage* UiMessages;
+    public int ActionCount;
+    public int ActionEventCount;
+    public int UiMessageCount;
+    public int EndPadding;
 }
 
 /// <summary>The functions that the engine calls. None of them may throw, because
@@ -55,6 +63,7 @@ internal static unsafe class Bootstrap
             Start = &Start,
             BeginFrame = &BeginFrame,
             FixedUpdate = &FixedUpdate,
+            SendCollisions = &SendCollisions,
             Update = &Update,
             LateUpdate = &LateUpdate,
             Stop = &Stop,
@@ -88,11 +97,19 @@ internal static unsafe class Bootstrap
         Input.SetState(frame.Input);
         Screen.width = (int)frame.Input.ScreenWidth;
         Screen.height = (int)frame.Input.ScreenHeight;
+        InputTable.SetFrame(
+            new ReadOnlySpan<ActionData>(frame.Actions, frame.ActionCount),
+            new ReadOnlySpan<ActionEvent>(frame.ActionEvents, frame.ActionEventCount));
+        UiDispatcher.SetFrame(new ReadOnlySpan<UiMessage>(frame.UiMessages, frame.UiMessageCount));
         Guard(ScriptRunner.BeginFrame);
     }
 
     [UnmanagedCallersOnly]
     private static void FixedUpdate() => Guard(ScriptRunner.FixedUpdate);
+
+    [UnmanagedCallersOnly]
+    private static void SendCollisions(CollisionMessage* messages, int count) =>
+        Guard(() => ScriptRunner.SendCollisions(new ReadOnlySpan<CollisionMessage>(messages, count)));
 
     [UnmanagedCallersOnly]
     private static void Update() => Guard(ScriptRunner.Update);

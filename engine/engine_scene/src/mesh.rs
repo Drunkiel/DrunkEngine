@@ -4,7 +4,7 @@ use std::{f32::consts::PI, sync::LazyLock};
 
 use bevy_reflect::{Reflect, std_traits::ReflectDefault};
 use bytemuck::{Pod, Zeroable};
-use glam::{Vec3, vec3};
+use glam::{Mat4, Vec3, vec3};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Reflect)]
 #[reflect(Default)]
@@ -55,6 +55,35 @@ impl PrimitiveMesh {
         });
         // The variants are numbered in the order of `ALL` and `MESHES`.
         &MESHES[self as usize]
+    }
+
+    /// The corners of a box around the mesh of an object.
+    pub fn bounding_box(self, transform: Mat4) -> [Vec3; 8] {
+        let (min, max) = self.data().bounds();
+        std::array::from_fn(|i| {
+            let side = |bit: usize| if i & bit == 0 { 0.0 } else { 1.0 };
+            let corner = min + (max - min) * vec3(side(1), side(2), side(4));
+            transform.transform_point3(corner)
+        })
+    }
+
+    /// The center and radius of a sphere around the mesh of an object.
+    pub fn bounding_sphere(self, transform: Mat4) -> (Vec3, f32) {
+        // All meshes are centered.
+        let extent = match self {
+            Self::Cube => vec3(0.5, 0.5, 0.5),
+            Self::Sphere => vec3(0.5, 0.0, 0.0),
+            Self::Capsule => vec3(0.0, 1.0, 0.0),
+            Self::Cylinder => vec3(0.5, 1.0, 0.0),
+            Self::Plane => vec3(5.0, 0.0, 5.0),
+            Self::Quad => vec3(0.5, 0.5, 0.0),
+        };
+        let scale = [transform.x_axis, transform.y_axis, transform.z_axis]
+            .map(|axis| axis.truncate().length_squared())
+            .into_iter()
+            .fold(0.0, f32::max)
+            .sqrt();
+        (transform.w_axis.truncate(), extent.length() * scale)
     }
 }
 
@@ -200,6 +229,22 @@ fn around(turn: f32) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounding_spheres_contain_the_meshes() {
+        let transform = Mat4::from_scale_rotation_translation(
+            vec3(1.0, 3.0, 0.5),
+            glam::Quat::from_rotation_x(0.7),
+            vec3(4.0, 5.0, 6.0),
+        );
+        for mesh in PrimitiveMesh::ALL {
+            let (center, radius) = mesh.bounding_sphere(transform);
+            for vertex in &mesh.data().vertices {
+                let point = transform.transform_point3(vertex.position);
+                assert!(point.distance(center) <= radius + 1e-4, "{mesh:?}");
+            }
+        }
+    }
 
     #[test]
     fn sizes_are_as_documented() {

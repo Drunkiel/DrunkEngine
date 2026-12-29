@@ -1,74 +1,224 @@
+use std::path::Path;
+
 use egui::{
-    Align, CollapsingHeader, Id, Layout, Popup, RichText, ScrollArea, TextEdit, Ui,
+    Align, CollapsingHeader, ComboBox, Id, Layout, Popup, RichText, ScrollArea, TextEdit, Ui,
     collapsing_header::CollapsingState, vec2,
 };
 use engine_editor::{
-    EditorContext, EditorWindow, SceneEditor,
-    engine_scene::{ObjectId, components::Transform},
+    EditorContext, EditorWindow, PlayState, SceneEditor,
+    engine_assets::is_input_actions,
+    engine_scene::{
+        ComponentInfo, MAX_LAYER, ObjectId, ObjectReference, Scene,
+        components::Transform,
+        input::PLAYER_INPUT,
+        interop::{FieldType, InteropValue, ValueType},
+        ui::{RECT_TRANSFORM, is_element},
+    },
     theme,
 };
 
-use crate::{reflect_ui, script_ui};
+use crate::{
+    event_ui, input_ui, rect_ui,
+    reflect_ui::{self, FieldPart, Mixed, Sources},
+    script_ui,
+    shared::Shared,
+    texture_ui::TextureInspector,
+};
 
 /// Components that every object has and that cannot be removed.
 const REQUIRED_COMPONENT: &str = "engine.transform";
 
 /// Shows and changes the components of the selected object.
+///
+/// With several objects, it shows the values of the one selected last, and marks those
+/// that others do not have. Changing a value changes it in all of them.
 #[derive(Default)]
 pub struct Inspector {
     search: String,
+    shared: Shared,
+    texture: TextureInspector,
 }
 
 impl EditorWindow for Inspector {
     fn ui(&mut self, ui: &mut Ui, ctx: &mut EditorContext<'_>) {
+        if let Some(path) = ctx.scene().selected_asset().map(Path::to_owned) {
+            if is_input_actions(&path) {
+                input_ui::file(ui, ctx, &path);
+            } else {
+                self.texture.show(ui, ctx, &path);
+            }
+            return;
+        }
         let scene = ctx.scene_mut();
-        let Some(id) = scene.selection() else {
+        let objects = scene.selected();
+        let Some(id) = objects.last().copied() else {
             return;
         };
+        self.shared.update(scene, &objects);
+        let revision = scene.scene().revision();
         // Controls keep their state per object, not per position in the window.
-        ui.push_id(id, |ui| {
-            header(ui, scene, id);
+        ui.push_id((id, objects.len()), |ui| {
+            header(ui, scene, &objects, &self.shared);
             ui.separator();
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for component in scene.scene().components(id) {
-                        component_ui(ui, scene, id, component);
+                    for component in self.shared.components.clone() {
+                        component_ui(ui, scene, &objects, component, &self.shared);
                         ui.separator();
                     }
-                    for component in scene.scene().unused_components(id) {
-                        unused_component_ui(ui, scene, id, &component);
-                        ui.separator();
+                    if objects.len() == 1 {
+                        for component in scene.scene().unused_components(id) {
+                            unused_component_ui(ui, scene, id, &component);
+                            ui.separator();
+                        }
                     }
-                    script_ui::scripts(ui, scene, id);
+                    script_ui::scripts(ui, scene, &objects, &self.shared);
+                    if self.shared.has_hidden {
+                        ui.weak("Components that only some of the objects have are not shown.");
+                    }
                     ui.add_space(4.0);
-                    ui.vertical_centered(|ui| self.add_component(ui, scene, id));
+                    ui.vertical_centered(|ui| self.add_component(ui, scene, &objects));
                 });
         });
+        // A running game changes the scene all the time, a stopped one only for the user.
+        if scene.play_state() == PlayState::Stopped && scene.scene().revision() != revision {
+            self.shared.refresh();
+        }
     }
 }
 
-fn header(ui: &mut Ui, scene: &mut SceneEditor, id: ObjectId) {
+fn header(ui: &mut Ui, scene: &mut SceneEditor, objects: &[ObjectId], shared: &Shared) {
+    let Some(id) = objects.last().copied() else {
+        return;
+    };
     let Some(object) = scene.scene().object(id) else {
         return;
     };
+    if objects.len() > 1 {
+        ui.weak(format!("{} objects", objects.len()));
+    }
     let (mut active, mut name) = (object.active, object.name.clone());
     ui.horizontal(|ui| {
-        if ui
-            .checkbox(&mut active, "")
-            .on_hover_text("Active objects are drawn")
-            .changed()
-        {
-            scene.scene_mut().set_active(id, active);
+        if reflect_ui::checkbox(ui, &mut active, "", shared.active_differs) {
+            for id in objects {
+                scene.scene_mut().set_active(*id, active);
+            }
         }
-        let field = TextEdit::singleline(&mut name).desired_width(f32::INFINITY);
-        if ui.add(field).changed() {
-            scene.scene_mut().set_name(id, &name);
+        if reflect_ui::text_field(ui, &mut name, shared.names_differ) {
+            for id in objects {
+                scene.scene_mut().set_name(*id, &name);
+            }
         }
     });
+    layer_row(ui, scene, objects, id, shared.layers_differ);
 }
 
-fn component_ui(ui: &mut Ui, scene: &mut SceneEditor, id: ObjectId, component: &'static str) {
+fn layer_row(
+    ui: &mut Ui,
+    scene: &mut SceneEditor,
+    objects: &[ObjectId],
+    id: ObjectId,
+    mixed: bool,
+) {
+    let Some(layer) = scene.scene().object(id).map(|object| object.layer) else {
+        return;
+    };
+    let layers = scene.layers();
+    let title = |layer: u8| match layers.get(usize::from(layer)) {
+        Some(name) if !name.is_empty() => name.clone(),
+        _ => format!("Layer {layer}"),
+    };
+    let mut chosen = None;
+    theme::property(ui, "Layer", |ui| {
+        ComboBox::from_id_salt("layer")
+            .selected_text(if mixed {
+                theme::MIXED.to_owned()
+            } else {
+                title(layer)
+            })
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for (number, name) in (0..=MAX_LAYER).zip(layers) {
+                    if !name.is_empty() {
+                        let is_current = number == layer && !mixed;
+                        if ui.selectable_label(is_current, name).clicked() {
+                            chosen = Some(number);
+                        }
+                    }
+                }
+                ui.separator();
+                ui.weak("Project Settings, Tags and Layers\nhas the list of layers");
+            });
+    });
+    if let Some(chosen) = chosen {
+        for id in objects {
+            scene.scene_mut().set_layer(*id, chosen);
+        }
+    }
+}
+
+/// Fields that refer to other objects.
+fn references(
+    ui: &mut Ui,
+    scene: &mut Scene,
+    objects: &[ObjectId],
+    component: &str,
+    mixed: &Mixed,
+) {
+    let Some(id) = objects.last().copied() else {
+        return;
+    };
+    let registry = scene.registry().clone();
+    let Some(index) = registry.index_of(component) else {
+        return;
+    };
+    let fields = registry.at(index).map_or(&[][..], ComponentInfo::fields);
+    for (field_index, field) in fields.iter().enumerate() {
+        let mut bytes = Vec::new();
+        if !matches!(field.field_type, FieldType::Value(ValueType::Object))
+            || !scene.read_field(id, index, field_index, &mut bytes)
+        {
+            continue;
+        }
+        let current = ObjectReference::read(&mut bytes.as_slice()).and_then(ObjectReference::get);
+        let required = field.requires.and_then(|id| registry.get(id));
+        let type_name = required.map_or("GameObject", ComponentInfo::type_name);
+        let mut chosen = None;
+        theme::property(ui, &reflect_ui::readable(field.name), |ui| {
+            let accepts = |other| {
+                !objects.contains(&other)
+                    && required.is_none_or(|info| scene.has_component(other, info.id()))
+            };
+            chosen = script_ui::object_field(
+                ui,
+                scene,
+                type_name,
+                current,
+                mixed.contains(field.name),
+                accepts,
+            );
+        });
+        if let Some(chosen) = chosen {
+            bytes.clear();
+            ObjectReference::new(chosen).write(&mut bytes);
+            for id in objects {
+                scene.write_field(*id, index, field_index, &bytes);
+            }
+        }
+    }
+}
+
+fn component_ui(
+    ui: &mut Ui,
+    scene: &mut SceneEditor,
+    objects: &[ObjectId],
+    component: &'static str,
+    shared: &Shared,
+) {
+    let Some((id, others)) = objects.split_last() else {
+        return;
+    };
     let registry = scene.scene().registry().clone();
     let Some(info) = registry.get(component) else {
         return;
@@ -78,50 +228,116 @@ fn component_ui(ui: &mut Ui, scene: &mut SceneEditor, id: ObjectId, component: &
         .show_header(ui, |ui| {
             ui.label(RichText::new(info.name()).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button("…", |ui| component_menu(ui, scene, id, component));
+                ui.menu_button("…", |ui| component_menu(ui, scene, objects, component));
             });
         })
         .body_unindented(|ui| {
-            if component == REQUIRED_COMPONENT {
-                transform_ui(ui, scene, id);
+            let mixed = shared.component(component);
+            let changed = if component == REQUIRED_COMPONENT {
+                transform_ui(ui, scene, *id, &mixed)
+            } else if component == RECT_TRANSFORM {
+                // It changes all objects itself, because some values depend on others.
+                rect_ui::show(ui, scene, objects, &mixed);
+                Vec::new()
+            } else if component == PLAYER_INPUT {
+                input_ui::player_input(ui, scene, objects, &mixed);
+                Vec::new()
             } else {
-                scene.scene_mut().edit_reflected(id, component, |value| {
-                    reflect_ui::fields(ui, value.as_partial_reflect_mut())
+                references(ui, scene.scene_mut(), objects, component, &mixed);
+                let mut changed = Vec::new();
+                let assets = scene.assets().clone();
+                let sorting_layers = scene.sorting_layers().to_vec();
+                let sources = Sources {
+                    assets: &assets,
+                    sorting_layers: &sorting_layers,
+                };
+                scene.scene_mut().edit_reflected(*id, component, |value| {
+                    let value = value.as_partial_reflect_mut();
+                    changed = reflect_ui::fields(ui, value, &mixed, sources);
+                    !changed.is_empty()
                 });
-            }
+                changed
+            };
+            copy_to_others(scene.scene_mut(), *id, others, component, &changed);
+            event_ui::show(ui, scene, objects, component, &mixed);
         });
     title
         .response
-        .context_menu(|ui| component_menu(ui, scene, id, component));
+        .context_menu(|ui| component_menu(ui, scene, objects, component));
 }
 
-fn component_menu(ui: &mut Ui, scene: &mut SceneEditor, id: ObjectId, component: &str) {
+/// Gives the other objects the values that the user has changed in one of them.
+fn copy_to_others(
+    scene: &mut Scene,
+    source: ObjectId,
+    others: &[ObjectId],
+    component: &str,
+    changed: &[FieldPart],
+) {
+    if changed.is_empty() || others.is_empty() {
+        return;
+    }
+    let Some(source) = scene
+        .reflected(source, component)
+        .and_then(|value| value.as_partial_reflect().to_dynamic().ok())
+    else {
+        return;
+    };
+    for id in others {
+        scene.edit_reflected(*id, component, |target| {
+            reflect_ui::copy_parts(&*source, target.as_partial_reflect_mut(), changed)
+        });
+    }
+}
+
+fn component_menu(ui: &mut Ui, scene: &mut SceneEditor, objects: &[ObjectId], component: &str) {
     theme::style_menu(ui);
     if theme::menu_item(ui, "Reset", false).clicked() {
-        scene.scene_mut().add_component(id, component);
+        for id in objects {
+            scene.scene_mut().add_component(*id, component);
+        }
         ui.close();
     }
     ui.add_enabled_ui(component != REQUIRED_COMPONENT, |ui| {
         if theme::menu_item(ui, "Remove Component", false).clicked() {
-            scene.scene_mut().remove_component(id, component);
+            for id in objects {
+                scene.scene_mut().remove_component(*id, component);
+            }
             ui.close();
         }
     });
 }
 
-fn transform_ui(ui: &mut Ui, scene: &mut SceneEditor, id: ObjectId) {
+/// Returns what the user has changed.
+fn transform_ui(
+    ui: &mut Ui,
+    scene: &mut SceneEditor,
+    id: ObjectId,
+    mixed: &Mixed,
+) -> Vec<FieldPart> {
+    let mut changed = Vec::new();
     let Some(mut transform) = scene.scene().component::<Transform>(id).copied() else {
-        return;
+        return changed;
     };
-    let mut changed = false;
-    changed |= reflect_ui::vector(ui, "Position", transform.position.as_mut(), 0.05);
-    changed |= reflect_ui::vector(ui, "Rotation", transform.rotation.as_mut(), 0.5);
-    changed |= reflect_ui::vector(ui, "Scale", transform.scale.as_mut(), 0.02);
-    if changed {
+    let is_element = is_element(scene.scene(), id);
+    for (field, label, value, speed) in [
+        ("position", "Position", &mut transform.position, 0.05),
+        ("rotation", "Rotation", &mut transform.rotation, 0.5),
+        ("scale", "Scale", &mut transform.scale, 0.02),
+    ] {
+        // The Rect Transform decides where elements of a user interface are.
+        if is_element && field == "position" {
+            continue;
+        }
+        let axes = reflect_ui::vector_row(ui, label, value.as_mut(), speed, mixed.axes(field));
+        changed.extend(reflect_ui::changed_axes(field, &axes));
+    }
+    if !changed.is_empty() {
         scene
             .scene_mut()
             .edit_component(id, |value: &mut Transform| *value = transform);
     }
+    changed
 }
 
 fn unused_component_ui(ui: &mut Ui, scene: &mut SceneEditor, id: ObjectId, component: &str) {
@@ -139,7 +355,7 @@ fn unused_component_ui(ui: &mut Ui, scene: &mut SceneEditor, id: ObjectId, compo
 }
 
 impl Inspector {
-    fn add_component(&mut self, ui: &mut Ui, scene: &mut SceneEditor, id: ObjectId) {
+    fn add_component(&mut self, ui: &mut Ui, scene: &mut SceneEditor, objects: &[ObjectId]) {
         let button = ui.add_sized(vec2(200.0, 22.0), egui::Button::new("Add Component"));
         if button.clicked() {
             self.search.clear();
@@ -158,7 +374,8 @@ impl Inspector {
                 }
                 theme::style_menu(ui);
                 let registry = scene.scene().registry().clone();
-                let present = scene.scene().components(id);
+                // Only what all objects have already is left out.
+                let present = &self.shared.components;
                 let search = self.search.to_lowercase();
                 ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                     let mut is_empty = true;
@@ -175,19 +392,24 @@ impl Inspector {
                     };
                     for info in registry.iter() {
                         if !present.contains(&info.id()) && item(ui, info.name()) {
-                            scene.scene_mut().add_component(id, info.id());
+                            for id in objects {
+                                if !scene.scene().has_component(*id, info.id()) {
+                                    scene.scene_mut().add_component(*id, info.id());
+                                }
+                            }
                         }
                     }
                     let mut added = None;
                     for class in scene.scripting().classes() {
-                        let scripts = scene.scene().scripts(id);
-                        let is_present = scripts.iter().any(|script| script.class == class.name);
+                        let is_present = self.shared.scripts.contains(&class.name);
                         if !is_present && item(ui, &script_ui::title(&class.name)) {
                             added = Some(class.name.clone());
                         }
                     }
                     if let Some(class) = added {
-                        scene.add_script(id, &class);
+                        for id in objects {
+                            scene.add_script(*id, &class);
+                        }
                     }
                     if is_empty {
                         ui.weak("No components found");

@@ -36,6 +36,39 @@ public abstract class NativeComponent : Component
         Write(field, bytes.Bytes);
     }
 
+    protected GameObject? GetObject(int field) => ObjectTable.Get(Get<ulong>(field));
+
+    /// <summary>The component of the object that the field refers to.</summary>
+    protected T? GetObject<T>(int field) where T : Component => GetObject(field)?.GetComponent<T>();
+
+    protected void SetObject(int field, GameObject? value) => Set(field, value != null ? value.Id : 0UL);
+
+    protected void SetObject(int field, Component? value) => SetObject(field, value != null ? value.gameObject : null);
+
+    protected Sprite? GetSprite(int field)
+    {
+        var id = Get<SpriteId>(field);
+        return id.Texture == 0 ? null : new Sprite(id);
+    }
+
+    protected void SetSprite(int field, Sprite? value) => Set(field, value is null ? default : value.Id);
+
+    protected Font? GetFont(int field)
+    {
+        ulong id = Get<ulong>(field);
+        return id == 0 ? null : new Font(id);
+    }
+
+    protected void SetFont(int field, Font? value) => Set(field, value is null ? 0UL : value.Id);
+
+    protected InputActionAsset? GetInputActions(int field)
+    {
+        ulong id = Get<ulong>(field);
+        return id == 0 ? null : InputTable.Asset(id);
+    }
+
+    protected void SetInputActions(int field, InputActionAsset? value) => Set(field, value?.Id ?? 0UL);
+
     protected void Call(int function, Arguments arguments) => Run(function, arguments);
 
     protected T Call<T>(int function, Arguments arguments) where T : unmanaged =>
@@ -63,8 +96,52 @@ internal static class ComponentTypes
 {
     // Contains types of the game, so it must be empty before the game can be unloaded.
     private static readonly Dictionary<Type, int> indices = [];
+    private static readonly Dictionary<int, Type> types = [];
+    private static readonly Dictionary<Type, Type[]> matches = [];
+    private static readonly List<Type> all = [];
 
-    internal static void Clear() => indices.Clear();
+    internal static void Clear()
+    {
+        indices.Clear();
+        types.Clear();
+        matches.Clear();
+        all.Clear();
+    }
+
+    /// <summary>Makes the generated classes known.</summary>
+    internal static void Register(Assembly assembly)
+    {
+        foreach (Type type in assembly.GetTypes())
+        {
+            if (type.IsSubclassOf(typeof(NativeComponent)) && !type.IsAbstract)
+            {
+                all.Add(type);
+            }
+        }
+    }
+
+    /// <summary>The class itself, or the components that are based on it, such as those
+    /// that are a `Collider`.</summary>
+    internal static Type[] Matching(Type type)
+    {
+        if (!matches.TryGetValue(type, out Type[]? result))
+        {
+            result = [.. all.FindAll(type.IsAssignableFrom)];
+            matches.Add(type, result);
+        }
+        return result;
+    }
+
+    /// <summary>The class of the component with this number. Null if scripts cannot use
+    /// it.</summary>
+    internal static Type? At(int index)
+    {
+        if (types.Count == 0)
+        {
+            all.ForEach(type => types.Add(IndexOf(type), type));
+        }
+        return types.GetValueOrDefault(index);
+    }
 
     internal static int IndexOf(Type type)
     {

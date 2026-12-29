@@ -61,6 +61,16 @@ internal static class ScriptAssembly
             }
             writer.WriteEndArray();
             WriteRequirements(writer, type.Type);
+            writer.WriteNumber("messages", type.CollisionMessages);
+            writer.WriteStartArray("methods");
+            foreach ((MethodInfo method, string parameter) in type.EventMethods())
+            {
+                writer.WriteStartObject();
+                writer.WriteString("name", method.Name);
+                writer.WriteString("parameter", parameter);
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
             writer.WriteEndObject();
         }
         writer.WriteEndArray();

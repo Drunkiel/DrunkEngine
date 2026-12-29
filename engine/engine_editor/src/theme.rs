@@ -4,7 +4,7 @@
 //! extensions match without any extra code. The colours are public for tools
 //! that paint something themselves.
 
-use std::sync::Arc;
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use egui::{
     Align, Button, Color32, Context, CornerRadius, DragValue, FontData, FontDefinitions,
@@ -94,7 +94,7 @@ pub fn apply(ctx: &Context) {
 fn fonts() -> FontDefinitions {
     const INTER: &str = "Inter";
     let mut fonts = FontDefinitions::default();
-    let data = FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.otf"));
+    let data = FontData::from_static(engine_scene::engine_assets::DEFAULT_FONT);
     fonts.font_data.insert(INTER.to_owned(), Arc::new(data));
     // The default fonts stay as a fallback for characters Inter does not have.
     fonts
@@ -317,6 +317,30 @@ pub fn property(ui: &mut Ui, label: &str, add_controls: impl FnOnce(&mut Ui)) {
 /// Adds a number that looks like a text field. It can be dragged and typed in.
 /// Numbers that are too long for `width` are cut off.
 pub fn number_field(ui: &mut Ui, field: DragValue<'_>, width: f32) -> Response {
+    let field = field.custom_formatter(|value, _| short_number(value));
+    number_field_as_is(ui, field, width)
+}
+
+/// What fields show if the selected objects have different values.
+pub const MIXED: &str = "—";
+
+/// Like [`number_field`], for a number that is not the same everywhere. Returns whether
+/// the user has entered one, even if it is the one that `field` has already.
+pub fn mixed_number_field(ui: &mut Ui, field: DragValue<'_>, width: f32) -> bool {
+    let was_typed = Rc::new(Cell::new(false));
+    let typed = was_typed.clone();
+    let field = field
+        .custom_formatter(|_, _| MIXED.to_owned())
+        .custom_parser(move |text| {
+            let number = text.trim().replace(',', ".").parse().ok();
+            typed.set(number.is_some());
+            number
+        });
+    let response = number_field_as_is(ui, field, width);
+    response.changed() || was_typed.get()
+}
+
+fn number_field_as_is(ui: &mut Ui, field: DragValue<'_>, width: f32) -> Response {
     let size = vec2(width, ui.spacing().interact_size.y);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
@@ -332,7 +356,6 @@ pub fn number_field(ui: &mut Ui, field: DragValue<'_>, width: f32) -> Response {
     }
     widgets.hovered.bg_stroke.color = BUTTON_HOVERED;
     widgets.active.bg_stroke.color = HIGHLIGHT;
-    let field = field.custom_formatter(|value, _| short_number(value));
     child.add_sized(size, field)
 }
 

@@ -14,6 +14,9 @@
   instanced call.
 - Handles and icons in the Scene window are drawn with egui on top of the picture.
   Grid and outlines are lines in the scene.
+- The order is: meshes, grid, sprites and canvases in the world, outlines, canvases on
+  the screen. See [0012](0012-assets-and-sprites.md).
+- Meshes and sprites outside of the view are left out.
 
 ## Colours
 
@@ -29,8 +32,7 @@ Vulkan SDK is needed.
 
 ## Limits
 
-- One directional light, no shadows, textures or materials.
+- One directional light, no shadows or materials. Only sprites have textures.
 - Both sides of every surface are drawn.
 - Every resource has its own memory allocation. Use an allocator such as
   `gpu-allocator` before there are many meshes and textures.
-- All objects are drawn, visible or not.

@@ -14,6 +14,13 @@
 | [architecture/0006-scenes-and-components.md](architecture/0006-scenes-and-components.md) | Decision: objects, components, ECS, scene files, Undo, play mode |
 | [architecture/0007-drawing-scenes.md](architecture/0007-drawing-scenes.md) | Decision: 3D pictures in editor windows |
 | [architecture/0008-csharp-scripts.md](architecture/0008-csharp-scripts.md) | Decision: C# scripts |
+| [architecture/0009-physics.md](architecture/0009-physics.md) | Decision: physics, and performance with many objects |
+| [architecture/0010-editing-several-objects.md](architecture/0010-editing-several-objects.md) | Decision: selecting and editing several objects |
+| [architecture/0011-frame-rate.md](architecture/0011-frame-rate.md) | Decision: measuring the frame rate, V-Sync; how to measure a scene |
+| [architecture/0012-assets-and-sprites.md](architecture/0012-assets-and-sprites.md) | Decision: importing images and fonts, sprites, sorting |
+| [architecture/0013-user-interfaces.md](architecture/0013-user-interfaces.md) | Decision: canvases, layout, text and reactions to the player |
+| [architecture/0014-input.md](architecture/0014-input.md) | Decision: devices, input actions, gamepads |
+| [../test_projects/README.md](../test_projects/README.md) | Projects for testing features by hand |
 
 The public API is documented in the source. Build it with
 `cargo doc --workspace --no-deps --open`.

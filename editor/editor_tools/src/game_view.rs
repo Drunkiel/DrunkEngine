@@ -1,8 +1,8 @@
 use egui::{Event, Key, PointerButton, Rect, Response, Sense, Ui};
 use engine_editor::{
     EditorContext, EditorWindow, PlayState,
-    engine_scene::render,
-    engine_scripting::{InputFrame, KeySet, key_number},
+    engine_input::{InputFrame, KeySet, key_number},
+    engine_scene::{glam::Vec2, render},
 };
 
 /// Shows the scene through the camera of the game, and passes keyboard and mouse to
@@ -23,11 +23,14 @@ impl EditorWindow for GameView {
         if ctx.scene().play_state() == PlayState::Playing && ctx.is_focused() {
             let input = self.read_input(ui, rect, &response);
             ctx.scene_mut().scripting_mut().input.add(input);
-        } else if self.held != KeySet::default() {
+        } else if ctx.scene().scripting().input.is_focused() {
             self.held = KeySet::default();
             ctx.scene_mut().scripting_mut().input.release_all();
         }
-        match render::game_view(ctx.scene().scene(), rect.aspect_ratio()) {
+        let size = (rect.size() * ui.ctx().pixels_per_point()).round();
+        let screen = Vec2::new(size.x, size.y);
+        ctx.scene_mut().set_screen_size(screen);
+        match render::game_view(ctx.scene().scene(), screen) {
             Some(view) => ctx.show_scene(ui, rect, view),
             None => {
                 ui.painter().text(
@@ -124,13 +127,14 @@ impl GameView {
                 ],
                 scroll: [scroll.x, scroll.y],
                 screen: [rect.width() * scale, rect.height() * scale],
+                is_mouse_inside: is_over,
             }
         })
     }
 }
 
 /// The name of a key in the `KeyCode` enum of C#. Empty for keys that it lacks.
-fn key_name(key: Key) -> &'static str {
+pub fn key_name(key: Key) -> &'static str {
     match key {
         Key::Num0 => "Alpha0",
         Key::Num1 => "Alpha1",

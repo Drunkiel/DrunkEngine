@@ -1,0 +1,17 @@
+[package]
+name = "engine_assets"
+description = "Images, sprites and fonts of a project, and their import settings. Contains no UI or Vulkan code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+ab_glyph.workspace = true
+engine_project.workspace = true
+image.workspace = true
+log.workspace = true
+serde.workspace = true
