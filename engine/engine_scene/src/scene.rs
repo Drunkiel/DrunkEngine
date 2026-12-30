@@ -10,15 +10,17 @@ use bevy_ecs::{
     world::World,
 };
 use bevy_reflect::Reflect;
+use engine_assets::AssetId;
 use glam::Mat4;
 use serde_json::Value;
 
 use crate::{
     ComponentRegistry, GameObject, MAX_LAYER, ObjectData, ObjectId, SceneSnapshot,
     StructureChanges,
-    assets::{Assets, SortingLayers},
-    components::Transform,
-    object,
+    assets::{Assets, RuntimeMaterials, SortingLayers},
+    components::{ShadowQuality, Transform},
+    object, physics_2d,
+    prefabs::{FIRST_DERIVED_ID, MissingPrefab, PrefabLink, Prefabs},
     scripts::{Scripts, replace_references},
     snapshot::{CachedObject, SnapshotCache},
     ui::TextCache,
@@ -32,21 +34,37 @@ struct UnusedComponents(BTreeMap<String, Value>);
 /// An object with everything below it, for [`Scene::paste`]. Can also be used in
 /// another scene.
 #[derive(Clone, Debug)]
-pub struct ObjectCopy(Vec<ObjectData>);
+pub struct ObjectCopy(SceneSnapshot);
+
+impl ObjectCopy {
+    /// The prefabs whose instances are among the objects.
+    pub fn prefabs(&self) -> Vec<AssetId> {
+        let links = self.0.objects.iter().filter_map(|object| object.link);
+        let mut prefabs: Vec<_> = links.map(|link| link.prefab).collect();
+        prefabs.dedup();
+        prefabs
+    }
+
+    pub(crate) fn into_objects(self) -> Vec<Arc<ObjectData>> {
+        self.0.objects
+    }
+}
 
 /// A hierarchy of game objects in a `bevy_ecs` world.
 ///
 /// Systems may change components freely. Objects have to be created, moved and
 /// removed through the scene.
 pub struct Scene {
-    world: World,
-    registry: Arc<ComponentRegistry>,
+    pub(crate) world: World,
+    pub(crate) registry: Arc<ComponentRegistry>,
     entities: HashMap<ObjectId, Entity>,
     /// Objects without a parent, in their order.
     roots: Vec<Entity>,
-    next_id: u64,
-    revision: u64,
+    pub(crate) next_id: u64,
+    pub(crate) revision: u64,
     pub(crate) scripts_revision: u64,
+    /// The prefabs that objects of the scene come from, as they are in these objects.
+    pub(crate) prefabs: Prefabs,
 }
 
 impl Scene {
@@ -54,6 +72,8 @@ impl Scene {
         let mut world = World::new();
         world.init_resource::<Assets>();
         world.init_resource::<SortingLayers>();
+        world.init_resource::<RuntimeMaterials>();
+        world.init_resource::<ShadowQuality>();
         world.init_resource::<TextCache>();
         Self {
             world,
@@ -63,6 +83,7 @@ impl Scene {
             next_id: 1,
             revision: 0,
             scripts_revision: 0,
+            prefabs: Prefabs::default(),
         }
     }
 
@@ -130,25 +151,35 @@ impl Scene {
     pub fn copy(&self, id: ObjectId) -> Option<ObjectCopy> {
         let mut objects = Vec::new();
         self.save_object(self.entity(id)?, &mut objects);
-        Some(ObjectCopy(objects))
+        Some(ObjectCopy(SceneSnapshot {
+            objects: objects.into_iter().map(Arc::new).collect(),
+            prefabs: self.prefabs.clone(),
+        }))
     }
 
     /// Adds copied objects as the last child of `parent`, or as a root. The transform
     /// relative to the parent stays the same.
     pub fn paste(&mut self, copy: &ObjectCopy, parent: Option<ObjectId>) -> Option<ObjectId> {
         let first = ObjectId(self.next_id);
+        // Prefabs may have changed since the objects were copied.
+        let copy = self.adopt(&copy.0);
         let new_ids: HashMap<_, _> = (self.next_id..)
-            .zip(&copy.0)
+            .zip(&copy.objects)
             .map(|(new_id, object)| (object.id, ObjectId(new_id)))
             .collect();
-        for (index, object) in copy.0.iter().enumerate() {
-            let mut object = object.clone();
+        for (index, object) in copy.objects.iter().enumerate() {
+            let mut object = ObjectData::clone(object);
             object.id = *new_ids.get(&object.id)?;
             object.parent = if index == 0 {
                 parent
             } else {
                 object.parent.and_then(|id| new_ids.get(&id).copied())
             };
+            // A part of a prefab without the rest of it is an ordinary object.
+            object.link = object.link.and_then(|link| {
+                let root = *new_ids.get(&link.root)?;
+                Some(PrefabLink { root, ..link })
+            });
             for script in &mut object.scripts {
                 script
                     .values
@@ -318,18 +349,8 @@ impl Scene {
 
     /// Whether the object and all its parents are active.
     pub fn is_active_in_hierarchy(&self, id: ObjectId) -> bool {
-        let mut current = self.entity(id);
-        if current.is_none() {
-            return false;
-        }
-        while let Some(entity) = current {
-            let object = self.world.get::<GameObject>(entity);
-            if !object.is_some_and(|object| object.active) {
-                return false;
-            }
-            current = self.world.get::<ChildOf>(entity).map(ChildOf::parent);
-        }
-        true
+        self.entity(id)
+            .is_some_and(|entity| object::is_active(&self.world, entity))
     }
 
     /// The object itself and everything below it, parents first. All objects for
@@ -448,6 +469,7 @@ impl Scene {
         let registry = self.registry.clone();
         if let (Some(entity), Some(info)) = (self.entity(id), registry.get(component)) {
             info.insert_default(self.world_mut(), entity);
+            physics_2d::fit_to_sprite(self, id, component);
             StructureChanges::add(&mut self.world, entity);
             for required in info.requires() {
                 if !self.has_component(id, required) {
@@ -569,7 +591,10 @@ impl Scene {
         for root in &self.roots {
             self.save_object(*root, &mut objects);
         }
-        SceneSnapshot::new(objects.into_iter().map(Arc::new).collect())
+        SceneSnapshot {
+            objects: objects.into_iter().map(Arc::new).collect(),
+            prefabs: self.prefabs.clone(),
+        }
     }
 
     /// Like [`snapshot`](Self::snapshot), but converts only objects that have changed
@@ -616,11 +641,15 @@ impl Scene {
         }
         // Changes from now on are newer than the snapshot.
         self.world.increment_change_tick();
-        SceneSnapshot::new(objects)
+        SceneSnapshot {
+            objects,
+            prefabs: self.prefabs.clone(),
+        }
     }
 
     /// Replaces all objects. Their ids are those of the snapshot.
     pub fn restore(&mut self, snapshot: &SceneSnapshot) {
+        let snapshot = self.adopt(snapshot).into_owned();
         self.clear();
         for object in &snapshot.objects {
             self.load_object(object);
@@ -631,6 +660,7 @@ impl Scene {
     /// objects alone that are the same in both snapshots, unless objects were created,
     /// removed or moved in the hierarchy.
     pub fn restore_changes(&mut self, current: &SceneSnapshot, target: &SceneSnapshot) {
+        let target = self.adopt(target);
         let place = |object: &Arc<ObjectData>| (object.id, object.parent);
         let has_same_places = current
             .objects
@@ -638,7 +668,7 @@ impl Scene {
             .map(place)
             .eq(target.objects.iter().map(place));
         if !has_same_places {
-            self.restore(target);
+            self.restore(&target);
             return;
         }
         for (old, new) in current.objects.iter().zip(&target.objects) {
@@ -696,10 +726,16 @@ impl Scene {
             parent: self.parent(object.id),
             components,
             scripts: self.scripts(object.id).to_vec(),
+            prefab: self
+                .world
+                .get::<MissingPrefab>(entity)
+                .map(|missing| missing.0.clone()),
+            index: None,
+            link: self.world.get::<PrefabLink>(entity).copied(),
         })
     }
 
-    fn load_object(&mut self, object: &ObjectData) {
+    pub(crate) fn load_object(&mut self, object: &ObjectData) {
         // Files edited by hand may use an id twice.
         let id = if self.contains(object.id) {
             log::warn!("`{}` has the id of another object; changed it", object.name);
@@ -746,6 +782,14 @@ impl Scene {
         } else {
             entity_mut.insert(UnusedComponents(unused));
         }
+        match object.link {
+            Some(link) => entity_mut.insert(link),
+            None => entity_mut.remove::<PrefabLink>(),
+        };
+        match &object.prefab {
+            Some(missing) => entity_mut.insert(MissingPrefab(missing.clone())),
+            None => entity_mut.remove::<MissingPrefab>(),
+        };
         let had_scripts = entity_mut.contains::<Scripts>();
         if object.scripts.is_empty() {
             entity_mut.remove::<Scripts>();
@@ -765,7 +809,10 @@ impl Scene {
     /// Creates an active object without a name.
     fn spawn(&mut self, id: ObjectId) -> Entity {
         self.revision += 1;
-        self.next_id = self.next_id.max(id.0.saturating_add(1));
+        // Those above are not given in order.
+        if id.0 < FIRST_DERIVED_ID {
+            self.next_id = self.next_id.max(id.0 + 1);
+        }
         let object = GameObject {
             id,
             name: String::new(),
@@ -951,16 +998,16 @@ mod tests {
         scene.set_active(child, false);
         let snapshot = scene.snapshot();
 
-        let text = serde_json::to_string(&snapshot).unwrap();
+        let text = serde_json::to_string(&scene.to_file()).unwrap();
         assert!(
             text.contains("\"points\":0.1,") || text.contains("\"points\":0.1}"),
             "{text}"
         );
-        let loaded: SceneSnapshot = serde_json::from_str(&text).unwrap();
-        assert_eq!(loaded, snapshot);
+        let loaded: crate::SceneFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(loaded, scene.to_file());
 
         let mut other = Scene::new(registry(true));
-        other.restore(&loaded);
+        other.load(&loaded);
         assert_eq!(other.snapshot(), snapshot);
         assert!(!other.object(child).unwrap().active);
         assert_eq!(other.component::<Health>(child).unwrap().tags, ["x"]);
@@ -1057,7 +1104,7 @@ mod tests {
         });
 
         let view = render::game_view(&scene, Vec2::ONE).unwrap();
-        assert_eq!(view.meshes.len(), 1);
+        assert_eq!(view.contents.instances.len(), 1);
         let point = (view.projection * view.view).project_point3(vec3(2.0, 1.0, 0.0));
         // X points right in the picture, as in Unity.
         assert!(point.x > 0.1 && point.y.abs() < 1e-4, "{point}");

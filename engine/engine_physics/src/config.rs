@@ -1,28 +1,31 @@
-use engine_project::sections::PhysicsSettings;
+use engine_project::sections::{IgnoredLayers, PhysicsSettings};
 use engine_scene::{MAX_LAYER, glam::Vec3};
 use rapier3d::geometry::{Group, InteractionGroups, InteractionTestMode};
 
-const LAYERS: usize = MAX_LAYER as usize + 1;
+/// For every layer, one bit for each layer it collides with.
+pub(crate) type LayerMasks = [u32; MAX_LAYER as usize + 1];
+
+pub(crate) fn layer_masks(ignored: &IgnoredLayers) -> LayerMasks {
+    std::array::from_fn(|layer| {
+        (0..=MAX_LAYER)
+            .filter(|other| ignored.collide(layer as u8, *other))
+            .fold(0, |mask, other| mask | 1 << other)
+    })
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PhysicsConfig {
     pub gravity: Vec3,
     pub solver_iterations: usize,
-    /// For every layer, one bit for each layer it collides with.
-    layer_masks: [u32; LAYERS],
+    layer_masks: LayerMasks,
 }
 
 impl PhysicsConfig {
     pub fn new(settings: &PhysicsSettings) -> Self {
-        let mask = |layer: usize| {
-            (0..=MAX_LAYER)
-                .filter(|other| settings.layers_collide(layer as u8, *other))
-                .fold(0, |mask, other| mask | 1 << other)
-        };
         Self {
             gravity: Vec3::from_array(settings.gravity.map(|value| value as f32)),
             solver_iterations: settings.solver_iterations.max(1) as usize,
-            layer_masks: std::array::from_fn(mask),
+            layer_masks: layer_masks(&settings.ignored_layers),
         }
     }
 

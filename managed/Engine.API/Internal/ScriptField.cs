@@ -77,6 +77,13 @@ internal sealed class ScriptField
             _ when type == typeof(LayerMask) => "layer_mask",
             _ when type == typeof(Sprite) => "sprite",
             _ when type == typeof(Font) => "font",
+            _ when type == typeof(Material) => "material",
+            _ when type == typeof(Mesh) => "mesh",
+            _ when type == typeof(Texture) => "texture",
+            _ when type == typeof(Model) => "model",
+            _ when type == typeof(Prefab) => "prefab",
+            _ when type == typeof(RuntimeAnimatorController) => "controller",
+            _ when type == typeof(AudioClip) => "audio_clip",
             _ when type == typeof(InputActionAsset) => "input_actions",
             _ when type == typeof(InputActionReference) => "input_action",
             _ => null,
@@ -246,6 +253,27 @@ internal sealed class ScriptField
                 writer.WriteNumber("font", font.Id);
                 writer.WriteEndObject();
                 break;
+            case Material material:
+                WritePart(writer, material.Id);
+                break;
+            case Mesh mesh:
+                WritePart(writer, mesh.Id);
+                break;
+            case Texture texture:
+                WritePart(writer, texture.Id);
+                break;
+            case Model model:
+                WritePart(writer, new AssetPart(model.Id, 0));
+                break;
+            case Prefab prefab:
+                WritePart(writer, new AssetPart(prefab.Id, 0));
+                break;
+            case AudioClip sound:
+                WritePart(writer, new AssetPart(sound.Id, 0));
+                break;
+            case RuntimeAnimatorController controller:
+                WritePart(writer, new AssetPart(controller.Id, 0));
+                break;
             case InputActionAsset asset:
                 writer.WriteStartObject();
                 writer.WriteNumber("input_actions", asset.Id);
@@ -303,6 +331,13 @@ internal sealed class ScriptField
             ? null
             : new Sprite(new SpriteId(json.GetProperty("texture").GetUInt64(), json.GetProperty("sprite").GetUInt64())),
         "font" => json.ValueKind == JsonValueKind.Null ? null : new Font(json.GetProperty("font").GetUInt64()),
+        "material" => ReadPart(json) is { } id ? new Material(id) : null,
+        "mesh" => ReadPart(json) is { } id ? new Mesh(id) : null,
+        "texture" => ReadPart(json) is { } id ? new Texture(id) : null,
+        "model" => ReadPart(json) is { } id ? new Model(id.Asset) : null,
+        "prefab" => ReadPart(json) is { } id ? new Prefab(id.Asset) : null,
+        "audio_clip" => ReadPart(json) is { } id ? new AudioClip(id.Asset) : null,
+        "controller" => ReadPart(json) is { } id ? new RuntimeAnimatorController(id.Asset) : null,
         "input_actions" => json.ValueKind == JsonValueKind.Null
             ? null
             : InputTable.Asset(json.GetProperty("input_actions").GetUInt64()),
@@ -319,6 +354,18 @@ internal sealed class ScriptField
         GameObject? gameObject = ObjectTable.Get(id);
         return Type == typeof(GameObject) ? gameObject : gameObject?.GetComponent(Type);
     }
+
+    private static void WritePart(Utf8JsonWriter writer, AssetPart id)
+    {
+        writer.WriteStartObject();
+        writer.WriteNumber("asset", id.Asset);
+        writer.WriteNumber("part", id.Part);
+        writer.WriteEndObject();
+    }
+
+    private static AssetPart? ReadPart(JsonElement json) => json.ValueKind == JsonValueKind.Null
+        ? null
+        : new AssetPart(json.GetProperty("asset").GetUInt64(), json.GetProperty("part").GetUInt64());
 
     private static void WriteReference(Utf8JsonWriter writer, GameObject gameObject)
     {

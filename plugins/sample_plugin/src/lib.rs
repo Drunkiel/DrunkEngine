@@ -14,11 +14,22 @@ use engine_editor::{
         components::{Time, Transform},
         glam::Vec3,
     },
-    theme,
+    theme::{
+        self,
+        icons::{Icon, Mark},
+    },
 };
 use serde::{Deserialize, Serialize};
 
 pub struct SamplePlugin;
+
+/// A page with lines of text. `theme::icons` has icons that are ready to use.
+const NOTE: Icon = Icon::new(&[
+    Mark::Frame((3.0, 1.5), (13.0, 14.5), 1.2),
+    Mark::Line(&[(5.5, 5.5), (10.5, 5.5)]),
+    Mark::Line(&[(5.5, 8.5), (10.5, 8.5)]),
+    Mark::Line(&[(5.5, 11.5), (8.5, 11.5)]),
+]);
 
 impl EditorExtension for SamplePlugin {
     fn name(&self) -> &str {
@@ -28,12 +39,15 @@ impl EditorExtension for SamplePlugin {
     fn register(&self, registrar: &mut EditorRegistrar<'_>) -> Result<(), RegistryError> {
         registrar.register_window(
             WindowDescriptor::new("sample_plugin.notes", "Notes")
+                .icon(NOTE)
                 .category("Samples")
                 .placement(Placement::Center)
                 .allow_multiple(),
             NotesWindow::default,
         )?;
-        registrar.register_settings(SettingsPage::new("Notes (Sample)", notes_settings))?;
+        registrar.register_settings(
+            SettingsPage::new("Notes (Sample)", notes_settings).with_icon(NOTE),
+        )?;
         registrar
             .register_component::<Rotator>("sample_plugin.rotator", "Rotator")?
             .function("reverse", [], Rotator::reverse)

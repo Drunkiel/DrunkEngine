@@ -3,19 +3,20 @@
 ## Decision
 
 - A window calls `EditorContext::show_scene` with a `RenderView`: camera matrices,
-  meshes, lines and light. It contains plain data, so windows need no Vulkan and
+  meshes, materials, lines and lights. It contains plain data, so windows need no Vulkan and
   the renderer does not see the scene.
 - The renderer draws each view to a texture of its own before it draws the
   interface. egui shows the texture like any other picture. Scene and Game can
   therefore be docked, detached and shown at the same time.
 - Textures exist only while a window uses them, and are created again when its size
   changes.
-- 4x MSAA and a depth buffer. Objects with the same mesh are drawn with one
+- 4x MSAA and a depth buffer. Objects with the same mesh and material are drawn with one
   instanced call.
 - Handles and icons in the Scene window are drawn with egui on top of the picture.
   Grid and outlines are lines in the scene.
-- The order is: meshes, grid, sprites and canvases in the world, outlines, canvases on
-  the screen. See [0012](0012-assets-and-sprites.md).
+- The order is: shadows, opaque meshes, sky, grid, transparent meshes, sprites and canvases in the world, outlines, canvases on
+  the screen. See [0012](0012-assets-and-sprites.md) and
+  [0016](0016-models-and-materials.md).
 - Meshes and sprites outside of the view are left out.
 
 ## Colours
@@ -32,7 +33,6 @@ Vulkan SDK is needed.
 
 ## Limits
 
-- One directional light, no shadows or materials. Only sprites have textures.
-- Both sides of every surface are drawn.
-- Every resource has its own memory allocation. Use an allocator such as
-  `gpu-allocator` before there are many meshes and textures.
+- Those of lights, shadows and materials are in [0016](0016-models-and-materials.md).
+- Meshes share memory, but every image has its own allocation. Use an allocator such as
+  `gpu-allocator` before there are thousands of images.

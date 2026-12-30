@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+engine_animation.workspace = true
+engine_audio.workspace = true
 engine_input.workspace = true
 engine_physics.workspace = true
 engine_project.workspace = true

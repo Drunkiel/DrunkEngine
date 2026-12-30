@@ -10,6 +10,10 @@
   device needs a layout in `controls.rs` and code that calls `Devices::set`.
 - `gilrs` reads gamepads and finds out which button is where. Only `gamepads.rs` uses it.
   On Linux it needs `libudev`.
+- Rumble in `gilrs` is turned off. Its thread writes to gamepads 20 times per second, also to
+  those that were disconnected while no game was running, and fills the log with errors.
+- `gilrs` reports only the first of several changes between two calls. Therefore gamepads are
+  looked for again after a pause and shortly after one came or went.
 - Actions are in `.inputactions` files with the format of the Input System of Unity, so
   files from there can be used. What the engine does not know, such as other
   interactions, is kept when a file is saved, and reported in the Console when the game

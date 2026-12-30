@@ -7,7 +7,10 @@ use bevy_reflect::{Reflect, std_traits::ReflectDefault};
 use glam::camera::lh::proj::directx::{orthographic, perspective};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 
-use crate::mesh::PrimitiveMesh;
+use crate::{
+    ObjectReference,
+    assets::{ImageReference, MaterialReference, MeshReference},
+};
 
 /// Attribute of [`Color`] fields that can be transparent. The Inspector does not offer
 /// it for others, because it has no effect on them.
@@ -169,11 +172,66 @@ fn round(value: f32, steps: f32) -> f32 {
 }
 
 /// Draws a mesh at the position of the object.
-#[derive(Component, Clone, Debug, Default, PartialEq, Reflect)]
+#[derive(Component, Clone, Debug, PartialEq, Reflect)]
 #[reflect(Default)]
 pub struct MeshRenderer {
-    pub mesh: PrimitiveMesh,
+    pub mesh: MeshReference,
+    /// One for each part of the mesh. Parts without one get the material of the engine.
+    pub materials: Vec<MaterialReference>,
+    /// Multiplies the color of the materials. Objects that differ only in this are drawn
+    /// together, so it is faster than materials with other colors.
     pub color: Color,
+    pub cast_shadows: bool,
+    pub receive_shadows: bool,
+}
+
+impl Default for MeshRenderer {
+    fn default() -> Self {
+        Self {
+            mesh: MeshReference::default(),
+            materials: Vec::new(),
+            color: Color::WHITE,
+            cast_shadows: true,
+            receive_shadows: true,
+        }
+    }
+}
+
+/// Draws a mesh that bones move. The position of the object itself has no effect.
+#[derive(Component, Clone, Debug, PartialEq, Reflect)]
+#[reflect(Default)]
+pub struct SkinnedMeshRenderer {
+    pub mesh: MeshReference,
+    /// As in [`MeshRenderer`].
+    pub materials: Vec<MaterialReference>,
+    pub color: Color,
+    pub cast_shadows: bool,
+    pub receive_shadows: bool,
+    /// The objects that move the mesh, in the order in which it knows them.
+    pub bones: Vec<ObjectReference>,
+}
+
+impl Default for SkinnedMeshRenderer {
+    fn default() -> Self {
+        Self {
+            mesh: MeshReference::NONE,
+            materials: Vec::new(),
+            color: Color::WHITE,
+            cast_shadows: true,
+            receive_shadows: true,
+            bones: Vec::new(),
+        }
+    }
+}
+
+/// What a camera shows where there are no objects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
+#[reflect(Default)]
+pub enum CameraBackground {
+    /// The sky, or the color if the scene has none.
+    #[default]
+    Sky,
+    Color,
 }
 
 /// Shows the scene in the Game view, looking along its Z axis.
@@ -192,6 +250,7 @@ pub struct Camera {
     pub near_plane: f32,
     #[reflect(@0.01..=100_000.0_f32)]
     pub far_plane: f32,
+    pub background_type: CameraBackground,
     pub background: Color,
     /// The active camera with the highest priority is used.
     pub priority: i32,
@@ -205,6 +264,7 @@ impl Default for Camera {
             field_of_view: 60.0,
             near_plane: 0.3,
             far_plane: 1000.0,
+            background_type: CameraBackground::Sky,
             background: Color::new(0.19, 0.3, 0.47),
             priority: 0,
         }
@@ -227,13 +287,17 @@ impl Camera {
 }
 
 /// Light from one direction, like the sun: the Z axis of the object.
-/// Only the first active one in the hierarchy is used.
+/// Only the first active one in the hierarchy can have shadows.
 #[derive(Component, Clone, Debug, PartialEq, Reflect)]
 #[reflect(Default)]
 pub struct DirectionalLight {
     pub color: Color,
     #[reflect(@0.0..=100.0_f32)]
     pub intensity: f32,
+    pub shadows: bool,
+    /// How dark shadows are. With 1, no light of this source reaches them.
+    #[reflect(@0.0..=1.0_f32)]
+    pub shadow_strength: f32,
 }
 
 impl Default for DirectionalLight {
@@ -241,6 +305,115 @@ impl Default for DirectionalLight {
         Self {
             color: Color::new(1.0, 0.957, 0.839),
             intensity: 1.0,
+            shadows: true,
+            shadow_strength: 1.0,
+        }
+    }
+}
+
+/// Light in all directions from a point, like a bulb.
+#[derive(Component, Clone, Debug, PartialEq, Reflect)]
+#[reflect(Default)]
+pub struct PointLight {
+    pub color: Color,
+    #[reflect(@0.0..=1000.0_f32)]
+    pub intensity: f32,
+    /// How far the light reaches, in meters.
+    #[reflect(@0.0..=10_000.0_f32)]
+    pub range: f32,
+}
+
+impl Default for PointLight {
+    fn default() -> Self {
+        Self {
+            color: Color::WHITE,
+            intensity: 2.0,
+            range: 10.0,
+        }
+    }
+}
+
+/// Light in the shape of a cone along the Z axis of the object, like a torch.
+#[derive(Component, Clone, Debug, PartialEq, Reflect)]
+#[reflect(Default)]
+pub struct SpotLight {
+    pub color: Color,
+    #[reflect(@0.0..=1000.0_f32)]
+    pub intensity: f32,
+    /// How far the light reaches, in meters.
+    #[reflect(@0.0..=10_000.0_f32)]
+    pub range: f32,
+    /// The whole angle of the cone in degrees.
+    #[reflect(@1.0..=179.0_f32)]
+    pub spot_angle: f32,
+    /// Inside of this angle the light has its full strength.
+    #[reflect(@0.0..=179.0_f32)]
+    pub inner_spot_angle: f32,
+}
+
+impl Default for SpotLight {
+    fn default() -> Self {
+        Self {
+            color: Color::WHITE,
+            intensity: 4.0,
+            range: 10.0,
+            spot_angle: 45.0,
+            inner_spot_angle: 25.0,
+        }
+    }
+}
+
+/// What surrounds the scene. It is the background of cameras, lights objects from all
+/// sides, and can be seen in shiny materials. The first active one is used.
+///
+/// The rotation of the object around Y turns the image.
+#[derive(Component, Clone, Debug, PartialEq, Reflect)]
+#[reflect(Default)]
+pub struct Sky {
+    /// A picture of all directions, twice as wide as it is high, for example an HDR file.
+    /// The colors are used without one.
+    pub panorama: ImageReference,
+    pub top_color: Color,
+    pub horizon_color: Color,
+    pub ground_color: Color,
+    /// How bright the sky is, also in reflections.
+    #[reflect(@0.0..=100.0_f32)]
+    pub brightness: f32,
+    /// How much it lights objects.
+    #[reflect(@0.0..=10.0_f32)]
+    pub ambient_intensity: f32,
+    #[reflect(@0.0..=1.0_f32)]
+    pub reflection_intensity: f32,
+}
+
+impl Default for Sky {
+    fn default() -> Self {
+        Self {
+            panorama: ImageReference::default(),
+            top_color: Color::new(0.33, 0.51, 0.75),
+            horizon_color: Color::new(0.76, 0.83, 0.88),
+            ground_color: Color::new(0.38, 0.36, 0.34),
+            brightness: 1.0,
+            ambient_intensity: 1.0,
+            reflection_intensity: 1.0,
+        }
+    }
+}
+
+/// How shadows are drawn. Set from the settings of the project.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct ShadowQuality {
+    /// How far from the camera there are shadows, in meters. 0 turns them off.
+    pub distance: f32,
+    /// The width of each of the shadow maps in pixels.
+    pub resolution: u32,
+}
+
+impl Default for ShadowQuality {
+    fn default() -> Self {
+        Self {
+            distance: 80.0,
+            resolution: 2048,
         }
     }
 }

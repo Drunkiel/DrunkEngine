@@ -1,6 +1,9 @@
 use egui::Ui;
 
-use crate::{EditorContext, EditorEvent};
+use crate::{
+    EditorContext, EditorEvent,
+    theme::icons::{self, Icon},
+};
 
 /// Identifies one open window. Never reused while the editor is running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -16,13 +19,16 @@ impl HostId {
 }
 
 /// Where a window is docked when it opens. The user can move it afterwards.
+///
+/// The editor starts with the first ones, and each splits what is there already. So `Right`
+/// takes the whole height, and `Bottom` the width of `Left` and `Center`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Placement {
     #[default]
     Center,
     Left,
-    Right,
     Bottom,
+    Right,
     /// In an OS window of its own.
     Floating,
 }
@@ -34,6 +40,7 @@ pub(crate) const DEFAULT_MENU: &str = "Window";
 pub struct WindowDescriptor {
     pub(crate) id: String,
     pub(crate) title: String,
+    pub(crate) icon: Icon,
     pub(crate) menu: String,
     pub(crate) category: Option<String>,
     pub(crate) placement: Placement,
@@ -50,6 +57,7 @@ impl WindowDescriptor {
         Self {
             id: id.into(),
             title: title.into(),
+            icon: icons::WINDOW,
             menu: DEFAULT_MENU.to_owned(),
             category: None,
             placement: Placement::default(),
@@ -58,6 +66,12 @@ impl WindowDescriptor {
             has_margin: true,
             show_on_play: false,
         }
+    }
+
+    /// Shown on the tab and in the menu.
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icon = icon;
+        self
     }
 
     /// Lists the window in another top-level menu instead of "Window".

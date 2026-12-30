@@ -82,6 +82,140 @@ For good performance with many objects:
   out if you do not need them.
 - Window, Frame Stats shows how long a step takes and how many objects are awake.
 
+## Models, materials and lights
+
+```csharp
+public Model crate;     // choose a model in the Inspector
+public Material gold;   // choose a material
+
+void Start()
+{
+    GameObject box = crate.Instantiate(new Vector3(0, 3, 0), Quaternion.identity);
+    box.GetComponentInChildren<Renderer>().sharedMaterial = gold;
+
+    // A copy that only this object uses.
+    GetComponent<Renderer>().material.color = Color.red;
+}
+```
+
+- `MeshRenderer` and `SkinnedMeshRenderer` are based on `Renderer`: `mesh`, `material`,
+  `sharedMaterial`, `materials`, `sharedMaterials`, `castShadows`, `receiveShadows`, and `color`,
+  which is multiplied with the material.
+- `Material`: `shader`, `surface`, `color`, `metallic`, `smoothness`, `emission`,
+  `emissionIntensity`, `mainTexture`, `normalMap` and others. `new Material()` creates one.
+- `Mesh`: `bounds`, `vertexCount`, `triangleCount`, `subMeshCount`. `PrimitiveMesh.Cube` and
+  others are the built-in ones.
+- `Resources.Load<Model>("Models/Crate")` also works for `Material`, `Texture` and `Mesh`.
+- `DirectionalLight`, `PointLight` and `SpotLight` are based on `Light`: `color`, `intensity`.
+- Bones are normal objects. Find them by name and turn their `Transform` to move a mesh.
+- Changes to materials are gone when the game stops.
+
+## Animations
+
+```csharp
+private Animator animator;
+
+void Start() => animator = GetComponent<Animator>();
+
+void Update()
+{
+    animator.SetFloat("Speed", body.velocity.magnitude);
+    if (Input.GetKeyDown(KeyCode.Space))
+    {
+        animator.SetTrigger("Jump");
+    }
+}
+
+// Called by an event of a clip. The parameter may be missing, or be a float, int, string or
+// AnimationEvent.
+void Footstep(int foot) { }
+```
+
+- Parameters: `SetFloat` (also with `dampTime`), `SetInteger`, `SetBool`, `SetTrigger`,
+  `ResetTrigger` and the methods to read them, with a name or `Animator.StringToHash(name)`.
+- States: `Play`, `CrossFade`, `CrossFadeInFixedTime`, `HasState`, `IsInTransition`,
+  `GetCurrentAnimatorStateInfo(layer).IsName("Run")`, `normalizedTime`.
+- `SetLayerWeight`, `speed`, `updateMode`, `runtimeAnimatorController`.
+- Animations run between `Update` and `LateUpdate`. Change bones in `LateUpdate` to be the last.
+- Clips can change fields of scripts. Those that the Inspector shows can be animated.
+
+## Sounds
+
+```csharp
+public AudioClip jump;   // choose a file in the Inspector
+
+void Jump() => GetComponent<AudioSource>().PlayOneShot(jump, 0.8f);
+```
+
+- `AudioSource`: `clip`, `Play`, `Stop`, `Pause`, `UnPause`, `PlayOneShot`, `isPlaying`, `time`,
+  `volume`, `pitch`, `loop`, `mute`, `stereoPan`, `spatialBlend`, `minDistance`, `maxDistance`.
+- `AudioSource.PlayClipAtPoint(clip, position)` needs no Audio Source in the scene.
+- `AudioListener.volume` and `AudioListener.pause` are for the whole game.
+- `Resources.Load<AudioClip>("Sounds/Jump")` finds a file by its path.
+- `AudioSource.output` is the name of its group in the Audio Mixer.
+
+```csharp
+AudioMixer.SetVolume("Music", AudioMixer.ToDecibels(slider.value));   // a slider from 0 to 1
+AudioMixer.SetLowPass("Music", 400f);                                 // 0 turns it off
+```
+
+`AudioMixer` also has `GetVolume`, `GetMute`, `SetMute`, `SetHighPass`, `SetEcho` and `SetReverb`.
+Its changes last until the game stops.
+
+## Prefabs
+
+```csharp
+public Prefab enemy;   // choose a prefab in the Inspector
+
+void Spawn()
+{
+    GameObject created = Instantiate(enemy, transform.position, Quaternion.identity);
+    created.GetComponent<Enemy>().speed = 5f;
+}
+```
+
+- Unlike in Unity, the type of the field is `Prefab` and not `GameObject`.
+- `Awake` and `OnEnable` of the new scripts have run when `Instantiate` returns, `Start` has not.
+- `Resources.Load<Prefab>("Prefabs/Enemy")` finds a prefab by its path.
+- Variants are prefabs, too.
+
+## 2D physics
+
+Sprites use components of their own, which work like those above: `Rigidbody2D`,
+`BoxCollider2D`, `CircleCollider2D` and `CapsuleCollider2D`. 2D and 3D objects never touch
+each other. GameObject, 2D Object, Dynamic Sprite creates a square that falls.
+
+```csharp
+public class Player2D : MonoBehaviour
+{
+    public LayerMask ground;
+    Rigidbody2D body;
+
+    void Start() => body = GetComponent<Rigidbody2D>();
+
+    void FixedUpdate()
+    {
+        body.velocity = new Vector2(Input.GetAxis("Horizontal") * 6f, body.velocity.y);
+        if (Input.GetKey(KeyCode.Space) && Physics2D.Raycast(transform.position, Vector2.down, 0.6f, ground))
+            body.velocity = new Vector2(body.velocity.x, 9f);
+    }
+
+    void OnTriggerEnter2D(Collider2D other) => Debug.Log($"touched {other.name}");
+}
+```
+
+- `Rigidbody2D`: `bodyType`, `gravityScale`, `velocity`, `angularVelocity` and `rotation` in
+  degrees, `AddForce`, `AddTorque`, `AddForceAtPosition`, `MovePosition`, `MoveRotation`,
+  `Sleep`, `WakeUp` and the fields in the Inspector.
+- `OnCollisionEnter2D`, `OnCollisionStay2D`, `OnCollisionExit2D` with a `Collision2D`, and
+  `OnTriggerEnter2D`, `OnTriggerStay2D`, `OnTriggerExit2D` with a `Collider2D`.
+- `Physics2D`: `Raycast`, `Linecast`, `CircleCast`, `BoxCast`, each also with `All`;
+  `OverlapPoint`, `OverlapCircle`, `OverlapBox`, each also with `All`; `gravity`,
+  `queriesHitTriggers`, `queriesStartInColliders`, `SyncTransforms`.
+- As in Unity, a ray that starts inside of a collider hits it at once. Use a `LayerMask`
+  without the layer of the player to look for the ground.
+- Turn on Freeze Rotation for characters. Turn them around with a negative X scale.
+
 ## Sprites and user interfaces
 
 ```csharp
@@ -145,7 +279,8 @@ public class Card : MonoBehaviour, IPointerClickHandler
 ## Fields in the Inspector
 
 Public fields and private ones with `[SerializeField]` are shown and saved. Types:
-numbers, `bool`, `string`, enums, `Vector2`, `Vector3`, `Color`, `LayerMask`, `Sprite`, `Font`,
+numbers, `bool`, `string`, enums, `Vector2`, `Vector3`, `Color`, `LayerMask`, `Sprite`, `Font`, `Material`,
+`Mesh`, `Texture`, `Model`, `Prefab`,
 `InputActionReference`, `InputActionAsset`, and references to `GameObject`, components and scripts. Attributes: `[Range]`, `[Header]`, `[Tooltip]`,
 `[HideInInspector]`, `[RequireComponent]`.
 
@@ -234,10 +369,20 @@ Settings, Player. `test_projects/input/actions_and_ui` shows all of this.
 
 ## Differences from Unity
 
-- There are no prefabs. `Instantiate` copies objects of the scene.
+- Fields for prefabs have the type `Prefab`. A field of the type `GameObject` is for objects of
+  the scene, which `Instantiate` copies.
 - An object can have one component or script of each class.
-- The alpha of a `Color` counts only for sprites and user interfaces.
-- `Sprite` and `Font` are not based on `Object`. `Resources` finds files in all of `Assets`,
+- Animators have no root motion, IK, avatars for humanoids, nested state machines or
+  `StateMachineBehaviour`. The component `Animation` does not exist.
+- A project has one Audio Mixer. `AudioMixer` is static, takes the name of a group and has methods
+  in place of `SetFloat`. There are no snapshots, sends or ducking.
+- Sounds have no Doppler or own curves for the distance. Scripts cannot
+  read or create samples. Without an Audio Listener, sounds are heard from the camera.
+- Transitions from Any State do not start the current state again, unless they allow it.
+- The alpha of a `Color` counts for sprites, user interfaces and transparent materials.
+- A model is not a `GameObject`: use `model.Instantiate(...)` instead of `Instantiate(model)`.
+- Materials have properties such as `metallic` instead of `SetFloat("_Metallic", ...)`.
+- `Sprite`, `Font`, `Material`, `Mesh`, `Texture` and `Model` are not based on `Object`. `Resources` finds files in all of `Assets`,
   not only in folders called `Resources`.
 - `Image.type` is called `imageType`, and `sortingLayerName` is `sortingLayer`.
 - All input actions are enabled when the game starts. `Enable()` is only needed after
@@ -256,11 +401,15 @@ Settings, Player. `test_projects/input/actions_and_ui` shows all of this.
   `Awake` was.
 - `[HideInInspector]` fields are not saved.
 - Lists, arrays and own classes are not shown as fields.
-- Tags and audio do not exist yet. Neither does `CharacterController`.
+- Tags do not exist yet. Neither does `CharacterController`.
 - Friction and bounciness are fields of colliders instead of a `PhysicMaterial`.
 - `Collision` has only the deepest contact point.
 - Hinges have `useMotor`, `motorVelocity` and `minAngle` instead of `motor` and
   `limits`. Springs have one `distance`. Joints do not break.
+- 2D physics has no polygon, edge or composite colliders, joints or effectors. Friction and
+  bounciness are fields of colliders instead of a `PhysicsMaterial2D`.
+- `OverlapCircle` and similar methods return the collider of the oldest object if there are
+  several, not the one with the lowest Z position.
 - New Rigidbodies are interpolated. In Unity this is off at first.
 - Setting the `transform` of a kinematic object moves it like `MovePosition`, so that it
   pushes others.

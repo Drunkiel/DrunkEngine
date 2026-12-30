@@ -2,8 +2,62 @@
 
 ## Unreleased
 
+### Fixed
+
+- "Open Animation Window" in the Inspector opens the selected clip, also if no object of the scene
+  plays it. Before, the window stayed empty.
+- A gamepad that was disconnected while no game was running filled the Console with errors.
+- Gamepads that come back work again without opening the project again.
+- Handles of scroll bars can be seen.
+
 ### Added
 
+- Sounds in WAV, OGG, MP3 and FLAC files. The Inspector shows and plays them.
+- Audio Source, which plays a sound everywhere or in 3D, and Audio Listener. "Master Volume",
+  "Speaker Mode" and "Sample Rate" in the project settings have an effect. This adds the
+  dependencies `symphonia` and `cpal`, which needs the ALSA library on Linux.
+- `AudioSource`, `AudioListener` and `AudioClip` in C#.
+- Audio Mixer: groups with a fader, Mute, Solo, Low Pass, High Pass, Echo and Reverb. "Output" of
+  an Audio Source chooses the group, and `AudioMixer` in C# changes it while the game runs.
+- Animations for 2D, 3D and user interfaces. Clips in `.anim` files change any number, color,
+  switch, sprite or other value of components and scripts, with curves, and call methods of
+  scripts. The Animation window edits them, with a preview and recording.
+- Animator with controllers in `.controller` files: states, transitions with conditions,
+  parameters, blend trees with one or two parameters, layers with weights and masks. The Animator
+  window edits them and shows the state of the running game.
+- Animations of glTF, GLB and FBX models, also from a file of their own for the same bones. The
+  Inspector and the Animation window show them, and "Edit a Copy" makes a file to change.
+- Several images dragged into the scene become an object with an animation.
+- `Animator`, `AnimatorStateInfo` and `AnimationEvent` in C#.
+- Several files and folders can be selected in the Project window with Ctrl, Shift, Ctrl+A or a
+  frame, and be moved, deleted and dragged into the scene together.
+- Presets in `.preset` files with the values of a component, a script or import settings. The
+  page "Presets" in the project settings chooses those for new objects and files.
+- `SettingsPage::with_scene` for pages that need the files of the project.
+- Prefabs with instances, variants and prefabs in prefabs. They are edited in a view of their
+  own, and changes in instances can be applied or reverted.
+- `Prefab` in C#, with `Instantiate` and `Resources.Load<Prefab>`.
+- "Message Details" shows all of a message after a double click in the Console, with its
+  source and time. Messages that repeat are one row with a number.
+- Models in the formats glTF, GLB, FBX, OBJ and STL, with hierarchy, materials, images and
+  bones. They can be dragged into the scene. This adds the dependencies `gltf`, `base64` and
+  `ufbx`, which needs a C compiler.
+- Materials in `.mat` files, with the shaders Standard (metallic, smoothness, normal,
+  occlusion and emission) and Unlit, cutout and transparent surfaces, and a preview.
+- Skinned Mesh Renderer. The Scene window shows the bones of selected objects.
+- Point and spot lights, shadows of the directional light, and a sky with light and
+  reflections. "Shadows" and "Shadow Distance" are in the project settings.
+- Mesh colliders for imported meshes, and "Convex".
+- `Material`, `Mesh`, `Model`, `Texture`, `Renderer`, `Light` and all new components in C#.
+- BMP, TGA and HDR images.
+- Icons for windows, menus, objects, components and files. Their colour shows the kind.
+- The Hierarchy has a search field and a button to create objects.
+- `theme` has icons and ready-made parts for windows of plugins; `WindowDescriptor::icon`
+  and `SettingsPage::with_icon`.
+- 2D physics with `rapier2d`: Rigidbody 2D; box, circle and capsule colliders; triggers;
+  `Physics2D` with raycasts and other queries, and messages such as `OnCollisionEnter2D` in
+  C#. The page "Physics 2D" in the project settings has gravity and layers.
+- "Static Sprite" and "Dynamic Sprite" in the menu "2D Object".
 - Input actions in `.inputactions` files, with a window to edit them, action maps,
   composites, processors and the interactions Hold, Tap and Multi Tap.
 - Gamepads. This adds the dependency `gilrs`, which needs `libudev` on Linux.
@@ -86,7 +140,19 @@
 
 ### Changed
 
-- Scene files have format version 3, which adds layers.
+- "Clean" in the Console is a button with text.
+- The folders in the Project window are apart from the files.
+- `SceneFile` reads and writes scene files; `SceneSnapshot` is only a copy in memory.
+- Scene files have format 5. Older ones can be opened, but not with older versions of the
+  engine once they are saved again.
+- `MeshRenderer.mesh` is a `Mesh` in C# instead of an enum. `PrimitiveMesh.Cube` still works.
+- Back sides of surfaces are not drawn, unless the material is double-sided.
+- New scenes have a sky. Lights have shadows, also in older scenes.
+- F also looks at the children of the selected objects.
+- New look of the editor: separate rounded panels, more space, section headers in the
+  Inspector, and menus and Play controls in one bar.
+- The Inspector takes the whole height of the editor.
+- Scene files store layers.
 - New cubes, spheres and other shapes have a collider. Those in existing scenes do not;
   add one with "Add Component".
 - The Physics settings and the layers are used.

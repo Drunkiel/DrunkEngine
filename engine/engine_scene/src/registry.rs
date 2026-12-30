@@ -7,20 +7,28 @@ use bevy_ecs::{
     world::World,
 };
 use bevy_reflect::{
-    FromReflect, GetTypeRegistration, PartialReflect, Reflect, TypeRegistry, Typed,
+    FromReflect, GetTypeRegistration, PartialReflect, Reflect, TypeInfo, TypeRegistry, Typed,
     serde::{TypedReflectDeserializer, TypedReflectSerializer},
 };
 use serde::de::DeserializeSeed;
 use serde_json::Value;
 
 use crate::{
-    components::{Camera, DirectionalLight, MeshRenderer, Transform},
+    animation::{ANIMATOR, Animator},
+    audio::{AUDIO_LISTENER, AUDIO_SOURCE, AudioListener, AudioSource},
+    components::{
+        Camera, DirectionalLight, MeshRenderer, PointLight, SkinnedMeshRenderer, Sky, SpotLight,
+        Transform,
+    },
     input::{EVENT_SYSTEM, EventSystem, PLAYER_INPUT, PlayerInput},
     interop::{ComponentField, ComponentFunction, ComponentMethod, WorldFunction, fields_of},
-    object::has_references,
+    object::{ObjectId, has_references, map_references},
     physics::{
         BoxCollider, CapsuleCollider, FixedJoint, HingeJoint, MeshCollider, RIGIDBODY, Rigidbody,
         SphereCollider, SpringJoint,
+    },
+    physics_2d::{
+        BoxCollider2D, COLLIDERS_2D, CapsuleCollider2D, CircleCollider2D, RIGIDBODY_2D, Rigidbody2D,
     },
     sprites::SpriteRenderer,
     ui::{
@@ -53,6 +61,9 @@ impl<T> SceneComponent for T where
 /// Changes a component and returns whether it is different now.
 type EditFn<'a> = dyn FnMut(&mut dyn Reflect) -> bool + 'a;
 
+/// Reads the data of a component.
+type ParseFn = fn(&Value, &TypeRegistry) -> Result<Box<dyn Reflect>, String>;
+
 /// Gives access to a type of component without knowing the type.
 pub struct ComponentInfo {
     id: &'static str,
@@ -62,6 +73,8 @@ pub struct ComponentInfo {
     get: fn(&World, Entity) -> Option<&dyn Reflect>,
     edit: fn(&mut World, Entity, &mut EditFn<'_>) -> bool,
     load: fn(&mut World, Entity, &Value, &TypeRegistry) -> Result<(), String>,
+    parse: ParseFn,
+    default: fn() -> Box<dyn PartialReflect>,
     type_name: &'static str,
     type_id: TypeId,
     fields: Vec<ComponentField>,
@@ -108,18 +121,20 @@ impl ComponentInfo {
                 changed
             },
             load: |world, entity, value, types| {
-                let registration = T::get_type_registration();
-                let data = TypedReflectDeserializer::new(&registration, types)
-                    .deserialize(value)
-                    .map_err(|error| error.to_string())?;
-                let component = T::from_reflect(data.as_ref())
-                    .ok_or_else(|| "the values do not fit the component".to_owned())?;
+                let component = parse::<T>(value, types)?;
                 if let Ok(mut entity) = world.get_entity_mut(entity) {
                     entity.insert(component);
                 }
                 Ok(())
             },
+            parse: |value, types| Ok(Box::new(parse::<T>(value, types)?)),
+            default: || Box::new(T::default()),
         }
+    }
+
+    /// The values of a new component.
+    pub(crate) fn default_value(&self) -> Box<dyn PartialReflect> {
+        (self.default)()
     }
 
     pub fn id(&self) -> &'static str {
@@ -168,12 +183,12 @@ impl ComponentInfo {
         (self.remove)(world, entity);
     }
 
-    pub(crate) fn get<'w>(&self, world: &'w World, entity: Entity) -> Option<&'w dyn Reflect> {
+    pub fn get<'w>(&self, world: &'w World, entity: Entity) -> Option<&'w dyn Reflect> {
         (self.get)(world, entity)
     }
 
     /// `edit` returns whether it changed the component. So does this function.
-    pub(crate) fn edit(
+    pub fn edit(
         &self,
         world: &mut World,
         entity: Entity,
@@ -181,6 +196,14 @@ impl ComponentInfo {
     ) -> bool {
         (self.edit)(world, entity, edit)
     }
+}
+
+fn parse<T: SceneComponent>(value: &Value, types: &TypeRegistry) -> Result<T, String> {
+    let registration = T::get_type_registration();
+    let data = TypedReflectDeserializer::new(&registration, types)
+        .deserialize(value)
+        .map_err(|error| error.to_string())?;
+    T::from_reflect(data.as_ref()).ok_or_else(|| "the values do not fit the component".to_owned())
 }
 
 /// Adds to a component that was just registered.
@@ -221,7 +244,7 @@ impl<T> ComponentBuilder<'_, T> {
         self
     }
 
-    /// `name` is a class in `physics.cs` or `ui.cs` that is the base of several components.
+    /// `name` is a class in `physics.cs`, `physics_2d.cs` or `ui.cs` that is the base of several components.
     fn group(self, name: &'static str) -> Self {
         self.info.group = Some(name);
         self
@@ -290,6 +313,20 @@ impl ComponentRegistry {
         ) {
             add::<T>(registry, id, name).map(|builder| builder.group("Collider"));
         }
+        fn add_physics_2d(registry: &mut ComponentRegistry) {
+            fn add_collider<T: SceneComponent>(
+                registry: &mut ComponentRegistry,
+                id: &'static str,
+                name: &str,
+            ) {
+                add::<T>(registry, id, name).map(|builder| builder.group("Collider2D"));
+            }
+            add::<Rigidbody2D>(registry, RIGIDBODY_2D, "Rigidbody 2D");
+            let [rectangle, circle, capsule] = COLLIDERS_2D;
+            add_collider::<BoxCollider2D>(registry, rectangle, "Box Collider 2D");
+            add_collider::<CircleCollider2D>(registry, circle, "Circle Collider 2D");
+            add_collider::<CapsuleCollider2D>(registry, capsule, "Capsule Collider 2D");
+        }
         fn add_joint<T: SceneComponent>(
             registry: &mut ComponentRegistry,
             id: &'static str,
@@ -299,14 +336,30 @@ impl ComponentRegistry {
         }
         let mut registry = Self::default();
         add::<Transform>(&mut registry, "engine.transform", "Transform");
-        add::<MeshRenderer>(&mut registry, "engine.mesh_renderer", "Mesh Renderer");
+        add::<MeshRenderer>(&mut registry, "engine.mesh_renderer", "Mesh Renderer")
+            .map(|builder| builder.group("Renderer"));
+        add::<SkinnedMeshRenderer>(
+            &mut registry,
+            "engine.skinned_mesh_renderer",
+            "Skinned Mesh Renderer",
+        )
+        .map(|builder| builder.group("Renderer"));
         add::<Camera>(&mut registry, "engine.camera", "Camera");
         add::<DirectionalLight>(
             &mut registry,
             "engine.directional_light",
             "Directional Light",
-        );
+        )
+        .map(|builder| builder.group("Light"));
+        add::<PointLight>(&mut registry, "engine.point_light", "Point Light")
+            .map(|builder| builder.group("Light"));
+        add::<SpotLight>(&mut registry, "engine.spot_light", "Spot Light")
+            .map(|builder| builder.group("Light"));
+        add::<Sky>(&mut registry, "engine.sky", "Sky");
         add::<SpriteRenderer>(&mut registry, "engine.sprite_renderer", "Sprite Renderer");
+        add::<Animator>(&mut registry, ANIMATOR, "Animator");
+        add::<AudioSource>(&mut registry, AUDIO_SOURCE, "Audio Source");
+        add::<AudioListener>(&mut registry, AUDIO_LISTENER, "Audio Listener");
         add_ui(&mut registry);
         add_selectable::<Button>(&mut registry, BUTTON, "Button");
         add_selectable::<Slider>(&mut registry, SLIDER, "Slider");
@@ -325,6 +378,7 @@ impl ComponentRegistry {
         add_joint::<FixedJoint>(&mut registry, "engine.fixed_joint", "Fixed Joint");
         add_joint::<HingeJoint>(&mut registry, "engine.hinge_joint", "Hinge Joint");
         add_joint::<SpringJoint>(&mut registry, "engine.spring_joint", "Spring Joint");
+        add_physics_2d(&mut registry);
         registry
     }
 
@@ -380,6 +434,42 @@ impl ComponentRegistry {
         // 0.10000000149011612.
         let text = serde_json::to_string(&TypedReflectSerializer::new(component, &self.types))?;
         serde_json::from_str(&text)
+    }
+
+    /// Reads a value of a type that some component contains.
+    pub(crate) fn parse_as(
+        &self,
+        info: &TypeInfo,
+        value: &Value,
+    ) -> Option<Box<dyn PartialReflect>> {
+        let registration = self.types.get(info.type_id())?;
+        TypedReflectDeserializer::new(registration, &self.types)
+            .deserialize(value)
+            .ok()
+    }
+
+    /// The data of a component as [`save`](Self::save) would write it, with all fields, and
+    /// with other objects that it refers to. Data that cannot be read stays as it is.
+    pub(crate) fn normalize(
+        &self,
+        component: &str,
+        value: &mut Value,
+        map: &dyn Fn(ObjectId) -> Option<ObjectId>,
+    ) {
+        if let Some(info) = self.get(component)
+            && let Ok(mut parsed) = (info.parse)(value, &self.types)
+        {
+            map_references(parsed.as_partial_reflect_mut(), map);
+            if let Ok(saved) = self.save(parsed.as_partial_reflect()) {
+                *value = saved;
+            }
+        }
+    }
+
+    /// Whether components of this kind can refer to objects.
+    pub(crate) fn can_refer(&self, component: &str) -> bool {
+        self.get(component)
+            .is_some_and(ComponentInfo::has_references)
     }
 
     pub(crate) fn load(

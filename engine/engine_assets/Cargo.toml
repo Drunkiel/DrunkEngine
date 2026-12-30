@@ -1,6 +1,6 @@
 [package]
 name = "engine_assets"
-description = "Images, sprites and fonts of a project, and their import settings. Contains no UI or Vulkan code."
+description = "Images, sprites, fonts, sounds, models and materials of a project, and their import settings. Contains no UI or Vulkan code."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,14 @@ workspace = true
 
 [dependencies]
 ab_glyph.workspace = true
+base64.workspace = true
+bytemuck.workspace = true
 engine_project.workspace = true
+glam.workspace = true
+gltf.workspace = true
 image.workspace = true
 log.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+symphonia.workspace = true
+ufbx.workspace = true

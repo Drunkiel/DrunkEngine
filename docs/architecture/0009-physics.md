@@ -15,6 +15,8 @@ and another language boundary. Rapier types do not leave the crate.
   while the game runs. Bevy systems and C# functions find it there.
 - `engine_editor` calls it from the game loop.
 
+2D physics is a second simulation, see [0015](0015-physics-2d.md).
+
 ## The game loop
 
 The order in a frame is: for every fixed step FixedUpdate, the simulation, and
@@ -76,7 +78,8 @@ With one core, the first two take 38 ms and 19 ms.
 
 ## Limits
 
-- Mesh colliders support only the built-in meshes, because there are no others yet.
+- Mesh colliders of bodies that move are always convex, because Rapier cannot let two hollow
+  meshes collide. They do not follow bones.
 - There are no character controllers, breaking joints or physics materials as assets.
   Friction and bounciness are fields of the colliders.
 - Results are not the same on every run, because work is divided between threads.

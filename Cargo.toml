@@ -1,7 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
+    "engine/engine_animation",
     "engine/engine_assets",
+    "engine/engine_audio",
     "engine/engine_core",
     "engine/engine_editor",
     "engine/engine_input",
@@ -23,7 +25,9 @@ edition = "2024"
 rust-version = "1.95"
 
 [workspace.dependencies]
+engine_animation = { path = "engine/engine_animation" }
 engine_assets = { path = "engine/engine_assets" }
+engine_audio = { path = "engine/engine_audio" }
 engine_core = { path = "engine/engine_core" }
 engine_editor = { path = "engine/engine_editor" }
 engine_input = { path = "engine/engine_input" }
@@ -44,7 +48,37 @@ egui-ash-renderer = "0.13"
 
 # Both are also used by the libraries for windows, so they cost nothing extra.
 ab_glyph = "0.2.33"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = [
+    "bmp",
+    "hdr",
+    "jpeg",
+    "png",
+    "tga",
+] }
+
+# Models. `ufbx` contains C code, which the build compiles.
+base64 = "0.22"
+gltf = { version = "1.4", default-features = false, features = [
+    "KHR_materials_emissive_strength",
+    "KHR_materials_pbrSpecularGlossiness",
+    "KHR_materials_unlit",
+    "KHR_texture_transform",
+    "names",
+    "utils",
+] }
+ufbx = "0.11"
+
+# Sounds. `cpal` needs the ALSA library on Linux. `symphonia` reads WAV, OGG, FLAC and MP3.
+cpal = "0.18"
+symphonia = { version = "0.6", default-features = false, features = [
+    "adpcm",
+    "flac",
+    "mp3",
+    "ogg",
+    "pcm",
+    "vorbis",
+    "wav",
+] }
 
 ash = "0.38"
 ash-window = "0.13"
@@ -58,7 +92,8 @@ gilrs = "0.11.2"
 libloading = "0.8"
 log = "0.4"
 naga = { version = "30.0", features = ["wgsl-in", "spv-out"] }
-# Uses glam for its math too, in the version above.
+# Both use glam for their math too, in the version above, and must be upgraded together.
+rapier2d = { version = "0.36", features = ["parallel"] }
 rapier3d = { version = "0.36", features = ["parallel"] }
 raw-window-handle = "0.6"
 rfd = "0.18"

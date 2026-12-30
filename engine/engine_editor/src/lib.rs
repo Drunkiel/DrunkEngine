@@ -13,12 +13,16 @@
 //! requests such as "open another window" are queued and applied after the
 //! current frame has been drawn.
 
+mod animation_session;
 mod context;
 mod editor;
 mod extension;
 mod manager;
+mod object_icons;
 mod object_menu;
+mod prefab_stage;
 mod preferences;
+mod presets;
 mod project_dialog;
 mod registry;
 mod scene_editor;
@@ -26,10 +30,12 @@ mod settings;
 pub mod theme;
 mod window;
 
+pub use animation_session::{AnimationSession, sprite_value};
 pub use context::{EditorCommand, EditorContext, EditorEvent};
 pub use editor::Editor;
 pub use extension::{EditorExtension, EditorRegistrar};
 pub use manager::{DetachedHost, WindowError, WindowManager};
+pub use object_icons::{component_icon, object_icon};
 pub use object_menu::object_menu;
 pub use registry::{RegistryError, WindowRegistry};
 pub use scene_editor::{PhysicsStats, PlayState, SceneEditor};
@@ -38,6 +44,7 @@ pub use window::{EditorWindow, HostId, Placement, WindowDescriptor, WindowInstan
 
 /// Re-exported so that extensions can use exactly the versions the editor uses.
 pub use egui;
+pub use engine_animation;
 pub use engine_project;
 pub use engine_scene;
 pub use engine_scene::engine_assets;

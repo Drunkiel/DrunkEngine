@@ -2,8 +2,8 @@
 
 ## Decision
 
-- `engine_assets` imports the files in `Assets`: PNG and JPG images, TTF and OTF
-  fonts. `AssetLibrary` knows all of them. The editor looks for changes once a second,
+- `engine_assets` imports the files in `Assets`: images, TTF and OTF fonts, and
+  [models and materials](0016-models-and-materials.md). `AssetLibrary` knows all of them. The editor looks for changes once a second,
   except while the game is playing.
 - Every asset has a file next to it with `.meta` added to its name, as in Unity. It
   holds a random id and the import settings. Scenes refer to assets by this id, so files
@@ -45,11 +45,11 @@ on one cloud core in a development build:
 
 ## Limits
 
-- No mipmaps, so images that are drawn much smaller than they are can flicker.
+- Sprites have no mipmaps, so images that are drawn much smaller than they are can flicker.
 - Images are not packed into atlases. Put sprites that are drawn together into one
   file.
 - Tiled sprites ignore their border.
-- No 2D physics, animation of sprites, or tilemaps yet. Meshes cannot use images.
+- No tilemaps yet.
 
 ## Libraries
 

@@ -1,6 +1,6 @@
 [package]
 name = "engine_physics"
-description = "Simulates the physics components of a scene with Rapier."
+description = "Simulates the 3D and 2D physics components of a scene with Rapier."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,4 +14,5 @@ bevy_ecs.workspace = true
 engine_project.workspace = true
 engine_scene.workspace = true
 log.workspace = true
+rapier2d.workspace = true
 rapier3d.workspace = true

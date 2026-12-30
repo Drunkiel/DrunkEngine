@@ -4,9 +4,12 @@ use std::f32::consts::{PI, TAU};
 
 use engine_editor::engine_scene::{
     ObjectId, Scene,
+    assets::{Assets, MeshReference},
+    engine_assets::AssetLibrary,
     glam::{Mat4, Quat, Vec3, vec3},
-    mesh::PrimitiveMesh,
+    mesh::{BUILTIN_MESHES, PrimitiveMesh},
     physics::{COLLIDERS, Collider, ColliderShape, HingeJoint, SpringJoint},
+    physics_2d::{COLLIDERS_2D, Collider2D, ColliderShape2D, Placement2D},
     render::LineVertex,
 };
 
@@ -14,14 +17,34 @@ const COLLIDER: [f32; 4] = [0.57, 0.96, 0.55, 1.0];
 const JOINT: [f32; 4] = [0.96, 0.62, 0.2, 1.0];
 const CIRCLE_POINTS: usize = 32;
 
+/// Of larger models, only a box around them is drawn.
+const MAX_OUTLINED_TRIANGLES: usize = 5000;
+
+/// Pairs of corners that differ in one bit.
+const BOX_EDGES: [(usize, usize); 12] = [
+    (0, 1),
+    (2, 3),
+    (4, 5),
+    (6, 7),
+    (0, 2),
+    (1, 3),
+    (4, 6),
+    (5, 7),
+    (0, 4),
+    (1, 5),
+    (2, 6),
+    (3, 7),
+];
+
 /// Outlines the colliders and joints of an object, and the colliders below it.
 pub fn add_physics(lines: &mut Vec<LineVertex>, scene: &Scene, id: ObjectId) {
     for object in scene.descendants(Some(id)) {
         let Some(entity) = scene.entity(object) else {
             continue;
         };
-        let (scale, rotation, position) =
-            scene.world_matrix(object).to_scale_rotation_translation();
+        let matrix = scene.world_matrix(object);
+        add_colliders_2d(lines, scene, object, matrix);
+        let (scale, rotation, position) = matrix.to_scale_rotation_translation();
         for kind in 0..COLLIDERS.len() {
             if let Some(collider) = Collider::read(scene.world(), entity, kind, scale) {
                 let center = position + rotation * collider.center;
@@ -30,11 +53,38 @@ pub fn add_physics(lines: &mut Vec<LineVertex>, scene: &Scene, id: ObjectId) {
                     to_world: Mat4::from_rotation_translation(rotation, center),
                     color: COLLIDER,
                 };
-                outline.shape(collider.shape);
+                match collider.shape {
+                    ColliderShape::Mesh { mesh, scale, .. } => {
+                        outline.mesh(mesh, scale, scene.world().resource::<Assets>());
+                    }
+                    shape => outline.shape(shape),
+                }
             }
         }
     }
     add_joints(lines, scene, id);
+}
+
+fn add_colliders_2d(lines: &mut Vec<LineVertex>, scene: &Scene, id: ObjectId, matrix: Mat4) {
+    let Some(entity) = scene.entity(id) else {
+        return;
+    };
+    let placement = Placement2D::new(matrix);
+    for kind in 0..COLLIDERS_2D.len() {
+        let Some(collider) = Collider2D::read(scene.world(), entity, kind, placement.scale) else {
+            continue;
+        };
+        let rotation = placement.rotation();
+        // Physics does not look at the Z axis, but the outline belongs to the object.
+        let position = placement.position.extend(matrix.w_axis.z);
+        let center = position + rotation * collider.offset.extend(0.0);
+        let mut outline = Outline {
+            lines,
+            to_world: Mat4::from_rotation_translation(rotation, center),
+            color: COLLIDER,
+        };
+        outline.shape_2d(collider.shape);
+    }
 }
 
 fn add_joints(lines: &mut Vec<LineVertex>, scene: &Scene, id: ObjectId) {
@@ -95,7 +145,37 @@ impl Outline<'_> {
                 half_length,
                 radius,
             } => self.capsule(axis, half_length, radius),
-            ColliderShape::Mesh { mesh, scale } => self.mesh(mesh, scale),
+            // Drawn by `mesh`, which needs the assets.
+            ColliderShape::Mesh { .. } => {}
+        }
+    }
+
+    fn shape_2d(&mut self, shape: ColliderShape2D) {
+        match shape {
+            ColliderShape2D::Box { half_size: half } => {
+                let corners = [
+                    vec3(-half.x, -half.y, 0.0),
+                    vec3(half.x, -half.y, 0.0),
+                    vec3(half.x, half.y, 0.0),
+                    vec3(-half.x, half.y, 0.0),
+                ];
+                for i in 0..4 {
+                    self.line(corners[i], corners[(i + 1) % 4]);
+                }
+            }
+            ColliderShape2D::Circle { radius } => {
+                self.arc(Vec3::ZERO, Vec3::X * radius, Vec3::Z, TAU);
+            }
+            ColliderShape2D::Capsule { end, radius } => {
+                let end = end.extend(0.0);
+                // To the right of the direction from one end to the other.
+                let side = end.normalize_or(Vec3::Y).cross(Vec3::Z) * radius;
+                self.arc(end, side, Vec3::Z, PI);
+                self.arc(-end, -side, Vec3::Z, PI);
+                for side in [side, -side] {
+                    self.line(end + side, -end + side);
+                }
+            }
         }
     }
 
@@ -145,9 +225,31 @@ impl Outline<'_> {
         }
     }
 
-    fn mesh(&mut self, mesh: PrimitiveMesh, scale: Vec3) {
+    fn mesh(&mut self, mesh: MeshReference, scale: Vec3, assets: &AssetLibrary) {
         let old = self.to_world;
         self.to_world = old * Mat4::from_scale(scale);
+        let primitive = (mesh.asset == BUILTIN_MESHES).then_some(mesh.mesh);
+        if let Some(primitive) = primitive.and_then(PrimitiveMesh::from_id) {
+            self.primitive(primitive);
+        } else if let Some(mesh) = mesh.get(assets) {
+            let triangles = mesh.data.indices.len() / 3;
+            if triangles <= MAX_OUTLINED_TRIANGLES {
+                for [a, b, c] in mesh.data.triangles() {
+                    self.line(a, b);
+                    self.line(b, c);
+                    self.line(c, a);
+                }
+            } else {
+                let corners = mesh.data.bounding_box(Mat4::IDENTITY);
+                for (from, to) in BOX_EDGES {
+                    self.line(corners[from], corners[to]);
+                }
+            }
+        }
+        self.to_world = old;
+    }
+
+    fn primitive(&mut self, mesh: PrimitiveMesh) {
         match mesh {
             PrimitiveMesh::Cube => self.cuboid(Vec3::splat(0.5)),
             PrimitiveMesh::Sphere => self.shape(ColliderShape::Sphere { radius: 0.5 }),
@@ -162,6 +264,5 @@ impl Outline<'_> {
             PrimitiveMesh::Plane => self.cuboid(vec3(5.0, 0.0, 5.0)),
             PrimitiveMesh::Quad => self.cuboid(vec3(0.5, 0.5, 0.0)),
         }
-        self.to_world = old;
     }
 }

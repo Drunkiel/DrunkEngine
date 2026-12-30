@@ -11,16 +11,26 @@ use std::{
     ptr, slice,
 };
 
+use engine_animation::{Animators, StateChange, StateInfo};
+use engine_audio::{Audio, MixerValue};
 use engine_input::{GamepadState, InputSystem, axis_value, display_name};
-use engine_physics::{Physics, QueryOptions, RayHit};
+use engine_physics::{Physics, Physics2D, QueryOptions, QueryOptions2D, QueryShape2D, RayHit};
 use engine_project::sections::InputAxis;
 use engine_scene::{
     GameObject, ObjectId, Scene,
-    assets::{Assets, SpriteReference},
+    assets::{
+        Assets, MaterialReference, MeshReference, RuntimeMaterials, SpriteReference, find_material,
+    },
     components::{Time, Transform},
-    glam::{Mat4, Quat, Vec3},
+    engine_assets::{
+        MaterialData, Shader, SurfaceMode, TextureReference, is_audio, is_controller, is_image,
+        is_material, is_model, is_prefab,
+    },
+    glam::{Mat4, Quat, Vec2, Vec3},
     input::{NotificationBehavior, PlayerInput},
     mesh::PrimitiveMesh,
+    meshes::{materials_of, set_material},
+    models,
     templates::ObjectTemplate,
     ui::{Button, EventArgument, EventCalls, Slider, Toggle, events::UiState},
 };
@@ -151,6 +161,46 @@ fn optional(id: u64) -> Option<ObjectId> {
 fn index(index: i32) -> usize {
     // Too large for any list.
     usize::try_from(index).unwrap_or(usize::MAX)
+}
+
+/// Must match `CastArguments2D` in `Physics2DCalls.cs`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct CastArguments2D {
+    /// 0 is a point, 1 a circle with the radius `size.x`, 2 a box.
+    shape: i32,
+    origin: Vec2,
+    size: Vec2,
+    /// In degrees.
+    angle: f32,
+    direction: Vec2,
+    distance: f32,
+    layers: i32,
+    include_triggers: i32,
+    include_start: i32,
+}
+
+impl CastArguments2D {
+    fn shape(&self) -> QueryShape2D {
+        match self.shape {
+            0 => QueryShape2D::Point,
+            1 => QueryShape2D::Circle {
+                radius: self.size.x,
+            },
+            _ => QueryShape2D::Box {
+                size: self.size,
+                angle: self.angle.to_radians(),
+            },
+        }
+    }
+
+    fn options(&self) -> QueryOptions2D {
+        QueryOptions2D {
+            layers: self.layers.cast_unsigned(),
+            include_triggers: self.include_triggers != 0,
+            include_start: self.include_start != 0,
+        }
+    }
 }
 
 /// Declares the functions and the table with pointers to them.
@@ -613,6 +663,60 @@ native_functions! {
         })
     }
 
+    fn get_gravity_2d(target: *mut Vec2) {
+        let gravity = with_scene(Vec2::ZERO, |scene| {
+            let physics = scene.world().get_resource::<Physics2D>();
+            physics.map_or(Vec2::ZERO, Physics2D::gravity)
+        });
+        // SAFETY: guaranteed by the caller.
+        unsafe { target.write(gravity) };
+    }
+
+    fn set_gravity_2d(gravity: *const Vec2) {
+        // SAFETY: guaranteed by the caller.
+        let gravity = unsafe { *gravity };
+        with_scene((), |scene| {
+            if let Some(mut physics) = scene.world_mut().get_resource_mut::<Physics2D>() {
+                physics.set_gravity(gravity);
+            }
+        });
+    }
+
+    fn sync_transforms_2d() {
+        with_scene((), |scene| Physics2D::sync_transforms(scene.world_mut()));
+    }
+
+    /// Returns whether something was hit.
+    fn cast_2d(arguments: *const CastArguments2D, target: *mut RayHit) -> i32 {
+        // SAFETY: guaranteed by the caller.
+        let cast = unsafe { *arguments };
+        let hit = with_scene(None, |scene| {
+            let (world, options) = (scene.world_mut(), cast.options());
+            Physics2D::cast(world, cast.shape(), cast.origin, cast.direction, cast.distance, options)
+        });
+        if let Some(hit) = hit {
+            // SAFETY: guaranteed by the caller.
+            unsafe { target.write(hit) };
+        }
+        i32::from(hit.is_some())
+    }
+
+    fn cast_all_2d(arguments: *const CastArguments2D) -> i32 {
+        // SAFETY: guaranteed by the caller.
+        let cast = unsafe { *arguments };
+        with_scene(0, |scene| {
+            let (world, options) = (scene.world_mut(), cast.options());
+            keep_hits(&Physics2D::cast_all(
+                world,
+                cast.shape(),
+                cast.origin,
+                cast.direction,
+                cast.distance,
+                options,
+            ))
+        })
+    }
+
     /// -1 if there is no such sprite.
     fn get_sprite_name(texture: u64, sprite: u64) -> i32 {
         with_scene(-1, |scene| {
@@ -656,6 +760,206 @@ native_functions! {
         with_scene(0, |scene| {
             let assets = scene.world().resource::<Assets>();
             assets.find_font(&path).unwrap_or(0)
+        })
+    }
+
+    /// The material of a part of the mesh of an object, as its two ids. With `copy`, the
+    /// object gets a copy that no other one uses. 0 if there is no such part.
+    fn get_material(id: u64, part: i32, copy: i32, material: *mut [u64; 2]) -> i32 {
+        with_scene(0, |scene| {
+            let (id, part) = (ObjectId::from_raw(id), index(part));
+            let found = materials_of(scene, id).get(part).copied();
+            let Some(mut found) = found else {
+                return 0;
+            };
+            let is_owner = scene
+                .world()
+                .resource::<RuntimeMaterials>()
+                .is_owner(found, id, part);
+            if copy != 0 && !is_owner {
+                found = copy_material(scene, found);
+                let mut materials = scene.world_mut().resource_mut::<RuntimeMaterials>();
+                materials.set_owner(found, id, part);
+                set_material(scene, id, part, found);
+            }
+            // SAFETY: guaranteed by the caller.
+            unsafe { *material = material_ids(found) };
+            1
+        })
+    }
+
+    fn set_material_of(id: u64, part: i32, asset: u64, material: u64) {
+        with_scene((), |scene| {
+            let material = material_reference(asset, material);
+            // Any larger number is a mistake, and would need a lot of memory.
+            if (0..256).contains(&part) {
+                set_material(scene, ObjectId::from_raw(id), index(part), material);
+            }
+        });
+    }
+
+    fn get_material_count(id: u64) -> i32 {
+        with_scene(0, |scene| {
+            length(materials_of(scene, ObjectId::from_raw(id)).len())
+        })
+    }
+
+    fn duplicate_material(asset: u64, material: u64, copy: *mut [u64; 2]) {
+        with_scene((), |scene| {
+            let result = copy_material(scene, material_reference(asset, material));
+            // SAFETY: guaranteed by the caller.
+            unsafe { *copy = material_ids(result) };
+        });
+    }
+
+    fn get_material_name(asset: u64, material: u64) -> i32 {
+        with_scene(-1, |scene| {
+            let material = find_material(scene.world(), material_reference(asset, material));
+            keep(material.name.clone().into_bytes())
+        })
+    }
+
+    /// Writes up to four numbers.
+    fn get_material_value(asset: u64, material: u64, property: i32, values: *mut [f32; 4]) {
+        with_scene((), |scene| {
+            let material = find_material(scene.world(), material_reference(asset, material));
+            let mut data = material.data.clone();
+            // SAFETY: guaranteed by the caller.
+            let values = unsafe { &mut *values };
+            material_value(&mut data, property, values, false);
+        });
+    }
+
+    fn set_material_value(asset: u64, material: u64, property: i32, values: *const [f32; 4]) {
+        // SAFETY: guaranteed by the caller.
+        let mut values = unsafe { *values };
+        if !values.iter().all(|value| value.is_finite()) {
+            log::error!(target: "script", "a material cannot contain NaN or infinity");
+            return;
+        }
+        edit_material(asset, material, |data| {
+            material_value(data, property, &mut values, true);
+        });
+    }
+
+    /// The image of a material as its two ids. The maps have the order of
+    /// `MaterialData::maps`.
+    fn get_material_map(asset: u64, material: u64, map: i32, texture: *mut [u64; 2]) {
+        with_scene((), |scene| {
+            let material = find_material(scene.world(), material_reference(asset, material));
+            let found = material.data.maps().get(index(map)).copied();
+            let found = found.unwrap_or_default();
+            // SAFETY: guaranteed by the caller.
+            unsafe { *texture = [found.asset, u64::from(found.image)] };
+        });
+    }
+
+    fn set_material_map(asset: u64, material: u64, map: i32, texture: u64, image: u64) {
+        edit_material(asset, material, |data| {
+            if let Some(target) = data.maps_mut().into_iter().nth(index(map)) {
+                *target = texture_reference(texture, image);
+            }
+        });
+    }
+
+    /// Finds an asset by its path. The kinds are 0 for materials, 1 for models, 2 for
+    /// images, 4 for prefabs and 3 for meshes: the first one in a model, or the one with the
+    /// name after the path. Writes two ids, and returns 0 if there is none.
+    fn find_asset(kind: i32, path: *const u8, length: i32, ids: *mut [u64; 2]) -> i32 {
+        // SAFETY: guaranteed by the caller.
+        let path = unsafe { text(path, length) };
+        with_scene(0, |scene| {
+            let assets = scene.world().resource::<Assets>();
+            let found = match kind {
+                0 => assets.find(&path, is_material).map(|id| [id, 0]),
+                1 => assets.find(&path, is_model).map(|id| [id, 0]),
+                2 => assets.find(&path, is_image).map(|id| [id, 0]),
+                4 => assets.find(&path, is_prefab).map(|id| [id, 0]),
+                5 => assets.find(&path, is_controller).map(|id| [id, 0]),
+                6 => assets.find(&path, is_audio).map(|id| [id, 0]),
+                _ => find_mesh(assets, &path),
+            };
+            let Some(found) = found else {
+                return 0;
+            };
+            // SAFETY: guaranteed by the caller.
+            unsafe { *ids = found };
+            1
+        })
+    }
+
+    /// The name of an asset of a kind as in `find_asset`, or -1 if it does not exist.
+    fn get_asset_name(kind: i32, asset: u64, part: u64) -> i32 {
+        with_scene(-1, |scene| {
+            let assets = scene.world().resource::<Assets>();
+            let name = match kind {
+                1 => assets.model(asset).map(|model| &model.name),
+                4 => assets.prefab(asset).map(|prefab| &prefab.name),
+                5 => assets.controller(asset).map(|controller| &controller.name),
+                6 => assets.audio(asset).map(|sound| &sound.name),
+                2 => assets
+                    .material_texture(texture_reference(asset, part))
+                    .map(|texture| &texture.name),
+                _ => mesh_reference(asset, part).get(assets).map(|mesh| &mesh.name),
+            };
+            name.map_or(-1, |name| keep(name.clone().into_bytes()))
+        })
+    }
+
+    /// The size of an image in pixels. Writes nothing if it does not exist.
+    fn get_texture_size(asset: u64, image: u64, size: *mut [i32; 2]) {
+        with_scene((), |scene| {
+            let assets = scene.world().resource::<Assets>();
+            if let Some(texture) = assets.material_texture(texture_reference(asset, image)) {
+                // SAFETY: guaranteed by the caller.
+                unsafe { *size = texture.size.map(u32::cast_signed) };
+            }
+        });
+    }
+
+    /// The lowest and highest corner of a mesh, and the numbers of its vertices, triangles
+    /// and parts. Writes nothing if it does not exist.
+    fn get_mesh_info(asset: u64, mesh: u64, corners: *mut [Vec3; 2], counts: *mut [i32; 3]) {
+        with_scene((), |scene| {
+            let assets = scene.world().resource::<Assets>();
+            if let Some(mesh) = mesh_reference(asset, mesh).get(assets) {
+                let data = &mesh.data;
+                let (min, max) = data.bounds();
+                let numbers = [
+                    data.vertices.len(),
+                    data.indices.len() / 3,
+                    data.sub_meshes.len(),
+                ];
+                // SAFETY: guaranteed by the caller.
+                unsafe {
+                    *corners = [min, max];
+                    *counts = numbers.map(length);
+                }
+            }
+        });
+    }
+
+    /// Returns the object that contains all others, or 0 if the file cannot be read.
+    fn create_model(model: u64, parent: u64) -> u64 {
+        with_scene(0, |scene| match models::create(scene, model, optional(parent)) {
+            Ok(id) => id.raw(),
+            Err(error) => {
+                log::error!(target: "script", "could not create a model: {error}");
+                0
+            }
+        })
+    }
+
+    /// Returns the object that contains all others, or 0 if the file cannot be read.
+    fn create_prefab(prefab: u64, parent: u64) -> u64 {
+        with_scene(0, |scene| {
+            match scene.instantiate_prefab(prefab, optional(parent)) {
+                Ok(id) => id.raw(),
+                Err(error) => {
+                    log::error!(target: "script", "could not create a prefab: {error}");
+                    0
+                }
+            }
         })
     }
 
@@ -742,6 +1046,98 @@ native_functions! {
         })
     }
 
+    /// `kind` is 0 to show the state at the time `a`, or 1 or 2 to change to it in the
+    /// time `a`, beginning at `b`. For 1, `a` is a part of the current motion, for 2 it is
+    /// in seconds. Returns 0 if there is no such state.
+    fn animator_change_state(id: u64, layer: i32, state: i32, kind: i32, a: f32, b: f32) -> i32 {
+        let change = match kind {
+            0 => StateChange::Play((!a.is_nan()).then_some(a)),
+            _ => StateChange::CrossFade {
+                duration: a,
+                is_fixed: kind == 2,
+                offset: b,
+            },
+        };
+        with_scene(0, |scene| {
+            let Some(entity) = scene.entity(ObjectId::from_raw(id)) else {
+                return 0;
+            };
+            let found = Animators::change_state(scene.world_mut(), entity, layer, state, change);
+            i32::from(found)
+        })
+    }
+
+    fn animator_has_state(id: u64, layer: i32, state: i32) -> i32 {
+        with_scene(0, |scene| {
+            let entity = scene.entity(ObjectId::from_raw(id));
+            i32::from(entity.is_some_and(|entity| {
+                Animators::has_state(scene.world_mut(), entity, layer, state)
+            }))
+        })
+    }
+
+    /// Writes nothing if there is no such state.
+    fn animator_state_info(id: u64, layer: i32, next: i32, target: *mut StateInfo) {
+        with_scene((), |scene| {
+            if let Some(entity) = scene.entity(ObjectId::from_raw(id))
+                && let Some(info) =
+                    Animators::state_info(scene.world_mut(), entity, layer, next != 0)
+            {
+                // SAFETY: guaranteed by the caller.
+                unsafe { target.write(info) };
+            }
+        });
+    }
+
+    /// The volume (0) or pause (1) of the whole game, or the length (2), channels (3) or
+    /// samples per second (4) of a sound. The first two are changed if `is_new` is 1.
+    fn audio_value(kind: i32, clip: u64, is_new: i32, value: f32) -> f32 {
+        with_scene(0.0, |scene| {
+            if kind >= 2 {
+                let assets = scene.world().resource::<Assets>().clone();
+                let data = assets.audio(clip).and_then(|clip| clip.data().ok());
+                return data.map_or(0.0, |data| match kind {
+                    2 => data.length(),
+                    3 => data.channels as f32,
+                    _ => data.rate as f32,
+                });
+            }
+            let Some(mut audio) = scene.world_mut().get_resource_mut::<Audio>() else {
+                return 0.0;
+            };
+            match (kind, is_new != 0) {
+                (0, false) => audio.listener_volume,
+                (0, true) => {
+                    audio.listener_volume = value.clamp(0.0, 1.0);
+                    value
+                }
+                (_, false) => f32::from(u8::from(audio.is_paused)),
+                (_, true) => {
+                    audio.is_paused = value != 0.0;
+                    value
+                }
+            }
+        })
+    }
+
+    /// A value of a group in the Audio Mixer. It is changed first if `is_new` is 1.
+    fn mixer_value(name: *const u8, length: i32, kind: i32, is_new: i32, value: f32) -> f32 {
+        // SAFETY: guaranteed by the caller.
+        let name = unsafe { text(name, length) };
+        with_scene(0.0, |scene| {
+            let audio = scene.world_mut().get_resource_mut::<Audio>();
+            let kind = usize::try_from(kind).ok().and_then(|kind| MixerValue::ALL.get(kind));
+            let (Some(mut audio), Some(kind)) = (audio, kind) else {
+                return 0.0;
+            };
+            if is_new != 0 {
+                audio.set_group_value(&name, *kind, value);
+                return value;
+            }
+            audio.group_value(&name, *kind)
+        })
+    }
+
     /// The methods that a button, slider or toggle calls, as JSON.
     fn get_event_calls(id: u64) -> i32 {
         with_scene(-1, |scene| {
@@ -817,6 +1213,121 @@ fn sprite_reference(texture: u64, sprite: u64) -> SpriteReference {
         // An id that is too large belongs to no sprite.
         sprite: u32::try_from(sprite).unwrap_or(u32::MAX),
     }
+}
+
+/// An id that is too large belongs to no part of an asset.
+fn part_id(id: u64) -> u32 {
+    u32::try_from(id).unwrap_or(u32::MAX)
+}
+
+fn material_reference(asset: u64, material: u64) -> MaterialReference {
+    MaterialReference {
+        asset,
+        material: part_id(material),
+    }
+}
+
+fn material_ids(material: MaterialReference) -> [u64; 2] {
+    [material.asset, u64::from(material.material)]
+}
+
+fn mesh_reference(asset: u64, mesh: u64) -> MeshReference {
+    MeshReference {
+        asset,
+        mesh: part_id(mesh),
+    }
+}
+
+fn texture_reference(asset: u64, image: u64) -> TextureReference {
+    TextureReference {
+        asset,
+        image: part_id(image),
+    }
+}
+
+fn copy_material(scene: &mut Scene, material: MaterialReference) -> MaterialReference {
+    let source = find_material(scene.world(), material).clone();
+    let mut materials = scene.world_mut().resource_mut::<RuntimeMaterials>();
+    materials.add(source.name.clone(), source.data.clone())
+}
+
+/// Changes a material for the running game. Its file stays as it is.
+fn edit_material(asset: u64, material: u64, edit: impl FnOnce(&mut MaterialData)) {
+    with_scene((), |scene| {
+        let reference = material_reference(asset, material);
+        let material = find_material(scene.world(), reference).clone();
+        let mut data = material.data.clone();
+        edit(&mut data);
+        if data != material.data {
+            let mut materials = scene.world_mut().resource_mut::<RuntimeMaterials>();
+            materials.set(reference, material.name.clone(), data);
+        }
+    });
+}
+
+/// Copies a property of a material from `values`, or to them. The numbers of the
+/// properties must match `MaterialProperty` in `Native.cs`.
+fn material_value(data: &mut MaterialData, property: i32, values: &mut [f32; 4], write: bool) {
+    let mut copy = |targets: &mut [f32]| {
+        for (target, value) in targets.iter_mut().zip(values.iter_mut()) {
+            if write {
+                *target = *value;
+            } else {
+                *value = *target;
+            }
+        }
+    };
+    let mut number = |value: f32| {
+        let mut value = [value];
+        copy(&mut value);
+        value[0]
+    };
+    match property {
+        0 => {
+            let value = number(f32::from(u8::from(data.shader == Shader::Unlit)));
+            data.shader = if value == 0.0 {
+                Shader::Standard
+            } else {
+                Shader::Unlit
+            };
+        }
+        1 => {
+            const MODES: [SurfaceMode; 3] = [
+                SurfaceMode::Opaque,
+                SurfaceMode::Cutout,
+                SurfaceMode::Transparent,
+            ];
+            let value = number(data.surface as u8 as f32);
+            data.surface = MODES.get(value as usize).copied().unwrap_or_default();
+        }
+        2 => data.alpha_cutoff = number(data.alpha_cutoff),
+        3 => data.double_sided = number(f32::from(u8::from(data.double_sided))) != 0.0,
+        4 => copy(&mut data.color),
+        5 => data.metallic = number(data.metallic),
+        6 => data.smoothness = number(data.smoothness),
+        7 => data.normal_strength = number(data.normal_strength),
+        8 => data.occlusion_strength = number(data.occlusion_strength),
+        9 => copy(&mut data.emission),
+        10 => data.emission_intensity = number(data.emission_intensity),
+        11 => copy(&mut data.tiling),
+        12 => copy(&mut data.offset),
+        _ => {}
+    }
+}
+
+/// The two ids of a mesh at a path, see `find_asset`.
+fn find_mesh(assets: &Assets, path: &str) -> Option<[u64; 2]> {
+    let find = |path: &str, name: Option<&str>| {
+        let id = assets.find(path, is_model)?;
+        let data = assets.model(id)?.data().ok()?;
+        let mut meshes = data.meshes.iter();
+        let mesh = meshes.find(|mesh| name.is_none_or(|name| mesh.asset.name == name))?;
+        Some([id, u64::from(mesh.id)])
+    };
+    find(path, None).or_else(|| {
+        let (path, name) = path.rsplit_once('/')?;
+        find(path, Some(name))
+    })
 }
 
 fn query_options(layers: i32, include_triggers: i32) -> QueryOptions {

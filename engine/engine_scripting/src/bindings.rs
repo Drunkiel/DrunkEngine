@@ -4,10 +4,13 @@ use std::{collections::BTreeMap, collections::BTreeSet, fmt::Write as _};
 
 use engine_scene::{
     ComponentInfo, ComponentRegistry,
+    animation::ANIMATOR,
+    audio::AUDIO_SOURCE,
     bevy_reflect::enums::EnumInfo,
     input::PLAYER_INPUT,
     interop::{FieldType, ValueType},
     physics::RIGIDBODY,
+    physics_2d::RIGIDBODY_2D,
     ui::BUTTON,
 };
 
@@ -15,29 +18,44 @@ use engine_scene::{
 const TRANSFORM: &str = "engine.transform";
 
 /// Members that every component has already.
-const INHERITED: [&str; 5] = ["name", "transform", "gameObject", "tag", "enabled"];
+const INHERITED: [&str; 4] = ["name", "transform", "gameObject", "tag"];
 
 /// Members that are declared by the base class of a group of components, see
 /// [`ComponentInfo::group`].
-const INHERITED_FROM_GROUP: [&str; 14] = [
-    "isTrigger",
-    "friction",
-    "bounciness",
-    "connectedBody",
-    "enableCollision",
-    "interactable",
-    "normalColor",
-    "highlightedColor",
-    "pressedColor",
-    "selectedColor",
-    "disabledColor",
-    "fadeDuration",
-    "targetGraphic",
-    "navigation",
-];
+fn inherited_from_group(group: Option<&str>) -> &'static [&'static str] {
+    match group {
+        Some("Renderer") => &["mesh", "color", "castShadows", "receiveShadows"],
+        Some("Light") => &["color", "intensity"],
+        Some("Collider") => &["isTrigger", "friction", "bounciness"],
+        Some("Collider2D") => &["isTrigger", "friction", "bounciness", "offset"],
+        Some("Joint") => &["connectedBody", "enableCollision"],
+        Some("Selectable") => &[
+            "interactable",
+            "normalColor",
+            "highlightedColor",
+            "pressedColor",
+            "selectedColor",
+            "disabledColor",
+            "fadeDuration",
+            "targetGraphic",
+            "navigation",
+        ],
+        _ => &[],
+    }
+}
+
+/// Additions to the generated class of the Animator.
+const ANIMATION: &str = include_str!("animation.cs");
+
+/// Additions to the generated classes for sounds.
+const AUDIO: &str = include_str!("audio.cs");
+
+/// Classes that work with the generated ones for lights.
+const RENDERING: &str = include_str!("rendering.cs");
 
 /// Classes that work with the generated ones for physics.
 const PHYSICS: &str = include_str!("physics.cs");
+const PHYSICS_2D: &str = include_str!("physics_2d.cs");
 
 /// Classes that work with the generated ones for user interfaces and input.
 const UI: &str = include_str!("ui.cs");
@@ -112,9 +130,26 @@ pub fn generate(registry: &ComponentRegistry) -> String {
     }
     if registry.index_of("engine.camera").is_some() {
         code.push_str(CAMERA);
+        code.push_str(RENDERING);
+    }
+    // Its functions are added by another crate.
+    if registry
+        .get(AUDIO_SOURCE)
+        .is_some_and(|info| !info.functions().is_empty())
+    {
+        code.push_str(AUDIO);
+    }
+    if registry
+        .get(ANIMATOR)
+        .is_some_and(|info| !info.functions().is_empty())
+    {
+        code.push_str(ANIMATION);
     }
     if registry.index_of(RIGIDBODY).is_some() {
         code.push_str(PHYSICS);
+    }
+    if registry.index_of(RIGIDBODY_2D).is_some() {
+        code.push_str(PHYSICS_2D);
     }
     if registry.index_of(BUTTON).is_some() && registry.index_of(PLAYER_INPUT).is_some() {
         code.push_str(UI);
@@ -130,7 +165,7 @@ fn class(info: &ComponentInfo, registry: &ComponentRegistry, enums: &Enums) -> S
         let name = camel_case(field.name);
         let new = if INHERITED.contains(&name.as_str()) {
             "new "
-        } else if info.group().is_some() && INHERITED_FROM_GROUP.contains(&name.as_str()) {
+        } else if inherited_from_group(info.group()).contains(&name.as_str()) {
             "override "
         } else {
             ""
@@ -142,11 +177,23 @@ fn class(info: &ComponentInfo, registry: &ComponentRegistry, enums: &Enums) -> S
                 format!("SetText({index}, value)"),
             ),
             FieldType::Value(
-                value @ (ValueType::Sprite | ValueType::Font | ValueType::InputActions),
+                value @ (ValueType::Sprite
+                | ValueType::Font
+                | ValueType::InputActions
+                | ValueType::Mesh
+                | ValueType::Material
+                | ValueType::Image
+                | ValueType::Controller
+                | ValueType::AudioClip),
             ) => {
                 let kind = match value {
                     ValueType::Sprite => "Sprite",
                     ValueType::Font => "Font",
+                    ValueType::Mesh => "Mesh",
+                    ValueType::Material => "Material",
+                    ValueType::Image => "Texture",
+                    ValueType::Controller => "Controller",
+                    ValueType::AudioClip => "AudioClip",
                     _ => "InputActions",
                 };
                 (
@@ -281,6 +328,11 @@ fn type_name(value: ValueType) -> &'static str {
         ValueType::Sprite => "global::Engine.Sprite",
         ValueType::Font => "global::Engine.Font",
         ValueType::InputActions => "global::Engine.InputActionAsset",
+        ValueType::Mesh => "global::Engine.Mesh",
+        ValueType::Material => "global::Engine.Material",
+        ValueType::Image => "global::Engine.Texture",
+        ValueType::Controller => "global::Engine.RuntimeAnimatorController",
+        ValueType::AudioClip => "global::Engine.AudioClip",
     }
 }
 
@@ -327,14 +379,16 @@ mod tests {
             "[NativeComponent(\"engine.camera\")]\n    public partial class Camera : NativeComponent",
             "public float fieldOfView\n        {\n            get => Get<float>(2);\n            set => Set(2, value);",
             "public global::Engine.Color background",
-            "get => (global::Engine.PrimitiveMesh)Get<int>(0);",
+            "public override global::Engine.Mesh mesh",
+            "public partial class PointLight : Light",
+            "public global::Engine.Texture panorama",
             "public global::Engine.Sprite sprite",
             "public float fillAmount",
             "get => GetObject<global::Engine.RectTransform>(14);",
             "public partial class Button : Selectable",
             "public override global::Engine.Image targetGraphic",
             "public global::Engine.InputActionAsset actions",
-            "public enum PrimitiveMesh\n    {\n        Cube,\n        Sphere,",
+            "public enum CameraBackground\n    {\n        Sky,\n        Color,",
         ] {
             assert!(code.contains(expected), "missing {expected} in:\n{code}");
         }

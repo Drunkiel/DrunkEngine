@@ -45,6 +45,12 @@ public abstract class Object
     public static T Instantiate<T>(T original, Vector3 position, Quaternion rotation, Transform? parent = null) where T : Object =>
         Copy(original, parent, true, position, rotation);
 
+    /// <summary>The same as <see cref="Prefab.Instantiate(Transform?)"/>.</summary>
+    public static GameObject Instantiate(Prefab prefab, Transform? parent = null) => prefab.Instantiate(parent);
+
+    public static GameObject Instantiate(Prefab prefab, Vector3 position, Quaternion rotation, Transform? parent = null) =>
+        prefab.Instantiate(position, rotation, parent);
+
     /// <summary>An active component of this type or a derived one, or null.</summary>
     public static T? FindObjectOfType<T>(bool includeInactive = false) where T : class
     {

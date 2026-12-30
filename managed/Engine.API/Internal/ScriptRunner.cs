@@ -335,6 +335,23 @@ internal static class ScriptRunner
         GameObject copy = ObjectTable.Get(copyId) ?? throw new InvalidOperationException("The object could not be copied.");
         copy.name = source.name + "(Clone)";
         Native.SetParent(copyId, parent != null ? parent.gameObject.Id : 0, worldPositionStays);
+        return Place(copy, position, rotation);
+    }
+
+    internal static GameObject Instantiate(Prefab prefab, Transform? parent, Vector3? position, Quaternion? rotation)
+    {
+        GameObject? created = ObjectTable.Get(Native.CreatePrefab(prefab.Id, parent != null ? parent.gameObject.Id : 0));
+        if (created == null)
+        {
+            throw new InvalidOperationException("The prefab does not exist any more or cannot be read.");
+        }
+        created.name = prefab.name + "(Clone)";
+        return Place(created, position, rotation);
+    }
+
+    /// <summary>Moves a new object and calls Awake of the scripts on it and below it.</summary>
+    private static GameObject Place(GameObject copy, Vector3? position, Quaternion? rotation)
+    {
         if (position is { } newPosition)
         {
             copy.transform.position = newPosition;
@@ -343,7 +360,7 @@ internal static class ScriptRunner
         {
             copy.transform.rotation = newRotation;
         }
-        foreach (MonoBehaviour script in Load(Native.GetDescendants(copyId)))
+        foreach (MonoBehaviour script in Load(Native.GetDescendants(copy.Id)))
         {
             RefreshActive(script);
         }

@@ -9,19 +9,26 @@
 //! Coordinates are the same as in Unity: left-handed, Y points up, Z forward.
 //! One unit is one meter.
 
+pub mod animation;
 pub mod assets;
+pub mod audio;
 mod changes;
 pub mod components;
 pub mod input;
 pub mod interop;
-pub mod mesh;
+pub mod meshes;
+pub mod models;
 mod object;
 pub mod physics;
+pub mod physics_2d;
 pub mod picking;
+pub mod prefabs;
+mod presets;
 mod registry;
 pub mod render;
 mod scene;
 mod scripts;
+pub mod sky;
 mod snapshot;
 pub mod sprites;
 pub mod templates;
@@ -29,11 +36,13 @@ pub mod ui;
 
 pub use bevy_ecs;
 pub use bevy_reflect;
-pub use changes::StructureChanges;
+pub use changes::{ChangeReader, StructureChanges};
 pub use engine_assets;
+pub use engine_assets::mesh;
 pub use glam;
-pub use object::{GameObject, MAX_LAYER, ObjectId, ObjectReference, RequiredComponent};
+pub use object::{GameObject, MAX_LAYER, ObjectId, ObjectReference, RequiredComponent, is_active};
+pub use presets::PresetUse;
 pub use registry::{ComponentBuilder, ComponentInfo, ComponentRegistry, SceneComponent};
 pub use scene::{ObjectCopy, Scene};
 pub use scripts::{ScriptData, object_reference, referenced_object, scripts_of};
-pub use snapshot::{ObjectData, SceneSnapshot, SnapshotCache};
+pub use snapshot::{ObjectData, SceneFile, SceneSnapshot, SnapshotCache};

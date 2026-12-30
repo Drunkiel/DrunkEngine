@@ -4,7 +4,7 @@ use egui::{Color32, FontId, Rect, RichText, ScrollArea, Sense, Stroke, Ui, vec2}
 use engine_core::{FrameRate, FrameRateSummary};
 use engine_editor::{
     EditorContext, EditorWindow, PlayState, engine_project::sections::GraphicsSettings,
-    engine_scene::components::MeshRenderer, theme,
+    engine_scene::meshes::renderer_of, theme,
 };
 
 /// Numbers that change more often cannot be read.
@@ -53,7 +53,7 @@ impl FrameStatsWindow {
         (self.objects, self.meshes) = (0, 0);
         scene.visit_active(|entity, _| {
             self.objects += 1;
-            self.meshes += usize::from(world.get::<MeshRenderer>(entity).is_some());
+            self.meshes += usize::from(renderer_of(world, entity).is_some());
         });
         self.updated = Some(Instant::now());
     }
@@ -67,7 +67,7 @@ impl FrameStatsWindow {
             } else {
                 theme::TEXT_WEAK
             };
-            ui.label(RichText::new(fps).size(22.0).color(color));
+            ui.label(RichText::new(fps).font(theme::bold(24.0)).color(color));
             if let Some(fps) = self.shown.current {
                 ui.weak(format!("{:.2} ms", 1000.0 / fps));
             }
@@ -95,7 +95,7 @@ impl FrameStatsWindow {
             vertical_sync(ui, ctx);
         });
 
-        ui.separator();
+        theme::group_title(ui, "Scene");
         let drawn = ctx.render_stats();
         row(ui, "Active Objects", &grouped(self.objects as u64));
         row(ui, "With a Mesh", &grouped(self.meshes as u64));
@@ -107,7 +107,7 @@ impl FrameStatsWindow {
             let moving = grouped(physics.active_bodies as u64);
             row(ui, "Moving Objects", &moving);
         }
-        ui.separator();
+        theme::group_title(ui, "Editor");
         let editor = ctx.engine().frame_stats().average();
         row(ui, "Editor Frame", &format_time(editor));
         ui.add_space(4.0);
@@ -126,7 +126,7 @@ fn vertical_sync(ui: &mut Ui, ctx: &mut EditorContext<'_>) {
     let Ok(mut graphics) = project.settings.get::<GraphicsSettings>() else {
         return;
     };
-    let checkbox = ui.checkbox(&mut graphics.vertical_sync, "V-Sync");
+    let checkbox = theme::checkbox(ui, &mut graphics.vertical_sync, "V-Sync", false);
     if checkbox
         .on_hover_text("Limits the frame rate to that of the screen while the game runs")
         .changed()
@@ -144,7 +144,7 @@ fn graph(ui: &mut Ui, frames: &FrameRate) {
     let size = vec2(ui.available_width(), GRAPH_HEIGHT);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 2.0, theme::INPUT);
+    painter.rect_filled(rect, theme::CORNER, theme::INPUT);
     let count = (rect.width() / BAR_WIDTH) as usize;
     let longest = frames.recent().take(count).max().unwrap_or_default();
     let top = longest.max(MIN_GRAPH_TIME).as_secs_f32() * 1.1;

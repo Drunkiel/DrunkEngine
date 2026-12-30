@@ -144,7 +144,8 @@ impl WindowState {
             }
         })?;
         editor.set_render_stats(self.host, self.renderer.stats());
-        if outcome == RenderOutcome::Retry {
+        // Images that are loaded in the meantime appear in one of the next pictures.
+        if outcome == RenderOutcome::Retry || self.renderer.is_loading() {
             self.window.request_redraw();
         }
         Ok(std::mem::take(&mut self.has_input))

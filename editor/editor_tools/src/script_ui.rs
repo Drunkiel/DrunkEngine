@@ -1,23 +1,27 @@
 //! Shows the scripts of an object in the Inspector.
 
-use egui::{
-    Align, Button, Id, Layout, RichText, ScrollArea, Ui, collapsing_header::CollapsingState,
-};
+use egui::{Id, ScrollArea, Ui};
 use engine_editor::{
     SceneEditor,
     engine_scene::{
         ObjectId, Scene, ScriptData,
-        assets::{FontReference, InputActionsReference, SpriteReference},
+        assets::{
+            ControllerReference, FontReference, InputActionsReference, MaterialReference,
+            MeshReference, SpriteReference,
+        },
+        audio::AudioClipReference,
         components::Color,
+        engine_assets::{AssetLibrary, TextureReference, animation::SCRIPT_PREFIX},
         object_reference, referenced_object,
     },
     engine_scripting::{FieldKind, ScriptField},
-    theme,
+    object_icon,
+    theme::{self, SectionHeader, icons, kind},
 };
 use serde_json::{Value, json};
 
 use crate::{
-    asset_fields,
+    asset_fields, preset_ui,
     reflect_ui::{self, Mixed, readable},
     shared::Shared,
 };
@@ -36,8 +40,8 @@ pub fn scripts(ui: &mut Ui, scene: &mut SceneEditor, objects: &[ObjectId], share
     for script in scene.scene().scripts(id).to_vec() {
         if shared.scripts.contains(&script.class) {
             let mixed = shared.script(&script.class);
-            script_ui(ui, scene, objects, &script, &mixed);
-            ui.separator();
+            let is_changed = shared.is_changed("scripts", &script.class);
+            script_ui(ui, scene, objects, &script, &mixed, is_changed);
         }
     }
 }
@@ -48,38 +52,45 @@ fn script_ui(
     objects: &[ObjectId],
     script: &ScriptData,
     mixed: &Mixed,
+    is_changed: bool,
 ) {
     let class = script.class.as_str();
     let fields = scene
         .scripting()
         .class(class)
         .map(|class| class.fields.clone());
-    let state = CollapsingState::load_with_default_open(ui.ctx(), Id::new(("script", class)), true);
-    let (_, header, _) = state
-        .show_header(ui, |ui| {
-            let mut enabled = script.enabled;
-            if reflect_ui::checkbox(ui, &mut enabled, "", mixed.contains("")) {
-                for id in objects {
-                    scene.set_script_enabled(*id, class, enabled);
-                }
-            }
-            let color = if fields.is_some() {
-                theme::TEXT_STRONG
-            } else {
-                theme::WARNING
-            };
-            ui.label(RichText::new(title(class)).strong().color(color))
-                .on_hover_text(class);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button("…", |ui| script_menu(ui, scene, objects, script));
-            });
-        })
-        .body_unindented(|ui| match &fields {
+    let mut enabled = script.enabled;
+    let title = title(class);
+    let (color, title_color) = if fields.is_some() && is_changed {
+        (kind::SCRIPT, kind::PREFAB)
+    } else if fields.is_some() {
+        (kind::SCRIPT, theme::TEXT_STRONG)
+    } else {
+        (theme::WARNING, theme::WARNING)
+    };
+    let header = SectionHeader {
+        title_color,
+        checked: Some((&mut enabled, mixed.contains(""))),
+        ..SectionHeader::new(icons::SCRIPT, color, &title)
+    };
+    let section = theme::section(ui, Id::new(("script", class)), header, |ui| {
+        theme::icon_menu(ui, icons::MORE, "Reset or remove", |ui| {
+            script_menu(ui, scene, objects, script);
+        });
+        let target = format!("{SCRIPT_PREFIX}{class}");
+        preset_ui::object_menu(ui, scene, objects, &target);
+    });
+    if section.toggled {
+        for id in objects {
+            scene.set_script_enabled(*id, class, enabled);
+        }
+    }
+    if section.is_open {
+        theme::section_body(ui, |ui| match &fields {
             Some(fields) => {
                 for field in fields {
                     if let Some(header) = &field.header {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(header).strong());
+                        theme::group_title(ui, header);
                     }
                     let row = ui.scope(|ui| {
                         let value = script.values.get(&field.name).unwrap_or(&field.default);
@@ -107,8 +118,9 @@ fn script_ui(
                 );
             }
         });
-    header
-        .response
+    }
+    section
+        .header
         .context_menu(|ui| script_menu(ui, scene, objects, script));
 }
 
@@ -138,20 +150,13 @@ fn with_axis(
 
 fn script_menu(ui: &mut Ui, scene: &mut SceneEditor, objects: &[ObjectId], script: &ScriptData) {
     theme::style_menu(ui);
-    if theme::menu_item(ui, "Reset", false).clicked() {
+    if theme::menu_entry(ui, icons::RESET, theme::TEXT, "Reset").clicked() {
         for id in objects {
-            let scripts = scene.scene().scripts(*id).iter();
-            let fields: Vec<_> = scripts
-                .filter(|other| other.class == script.class)
-                .flat_map(|other| other.values.keys().cloned())
-                .collect();
-            for field in fields {
-                scene.set_script_value(*id, &script.class, &field, None);
-            }
+            scene.reset_script(*id, &script.class);
         }
         ui.close();
     }
-    if theme::menu_item(ui, "Remove Component", false).clicked() {
+    if theme::menu_entry(ui, icons::TRASH, theme::TEXT, "Remove Component").clicked() {
         for id in objects {
             scene.scene_mut().remove_script(*id, &script.class);
         }
@@ -233,6 +238,27 @@ fn field_row(
                     Value::Null
                 } else {
                     json!({ "font": font.0 })
+                }
+            })
+        }
+        FieldKind::Material
+        | FieldKind::Mesh
+        | FieldKind::Texture
+        | FieldKind::Model
+        | FieldKind::Prefab
+        | FieldKind::Controller
+        | FieldKind::AudioClip => {
+            let asset = value["asset"].as_u64().unwrap_or(0);
+            let part = value["part"].as_u64().unwrap_or(0) as u32;
+            let mut chosen = None;
+            theme::property(ui, &label, |ui| {
+                chosen = asset_part_field(ui, scene.assets(), field.kind, (asset, part), is_mixed);
+            });
+            chosen.map(|(asset, part)| {
+                if asset == 0 {
+                    Value::Null
+                } else {
+                    json!({ "asset": asset, "part": part })
                 }
             })
         }
@@ -320,10 +346,7 @@ pub fn object_field(
         Some(Some(object)) => format!("{} ({type_name})", object.name),
     };
     let mut result = None;
-    let button = Button::new(text)
-        .fill(theme::INPUT)
-        .truncate()
-        .min_size(egui::vec2(ui.available_width(), 0.0));
+    let button = theme::reference_button(ui, &text);
     let (response, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
         theme::style_menu(ui);
         ui.set_min_width(180.0);
@@ -337,7 +360,8 @@ pub fn object_field(
                     continue;
                 };
                 ui.push_id(id, |ui| {
-                    if theme::menu_item(ui, &object.name, current == Some(id)).clicked() {
+                    let (icon, color) = object_icon(scene, id);
+                    if theme::menu_entry(ui, icon, color, &object.name).clicked() {
                         result = Some(Some(id));
                         ui.close();
                     }
@@ -345,6 +369,12 @@ pub fn object_field(
             }
         });
     });
+    let (icon, color) = current
+        .filter(|id| scene.contains(*id))
+        .map_or((icons::OBJECT, theme::TEXT_WEAK), |id| {
+            object_icon(scene, id)
+        });
+    theme::reference_icon(ui, &response, icon, color);
     if let Some(dragged) = response.dnd_hover_payload::<ObjectId>()
         && accepts(*dragged)
     {
@@ -368,4 +398,47 @@ fn short_numbers(numbers: &[f32]) -> Value {
         .iter()
         .map(|number| serde_json::from_str::<Value>(&number.to_string()).unwrap_or_default())
         .collect()
+}
+
+/// A field for an asset, or something in it, as the id of the file and the number of the
+/// part. Returns the new ones if the user changed them.
+fn asset_part_field(
+    ui: &mut Ui,
+    assets: &AssetLibrary,
+    kind: FieldKind,
+    (asset, part): (u64, u32),
+    mixed: bool,
+) -> Option<(u64, u32)> {
+    match kind {
+        FieldKind::Material => {
+            let current = MaterialReference {
+                asset,
+                material: part,
+            };
+            asset_fields::material_field(ui, assets, current, mixed, "None (Material)")
+                .map(|material| (material.asset, material.material))
+        }
+        FieldKind::Mesh => {
+            let current = MeshReference { asset, mesh: part };
+            asset_fields::mesh_field(ui, assets, current, mixed).map(|mesh| (mesh.asset, mesh.mesh))
+        }
+        FieldKind::Texture => {
+            let current = TextureReference { asset, image: part };
+            asset_fields::texture_field(ui, assets, current, mixed)
+                .map(|texture| (texture.asset, texture.image))
+        }
+        FieldKind::Prefab => {
+            asset_fields::prefab_field(ui, assets, asset, mixed).map(|prefab| (prefab, 0))
+        }
+        FieldKind::AudioClip => {
+            asset_fields::audio_field(ui, assets, AudioClipReference(asset), mixed)
+                .map(|clip| (clip.0, 0))
+        }
+        FieldKind::Controller => {
+            let current = ControllerReference(asset);
+            asset_fields::controller_field(ui, assets, current, mixed)
+                .map(|controller| (controller.0, 0))
+        }
+        _ => asset_fields::model_field(ui, assets, asset, mixed).map(|model| (model, 0)),
+    }
 }

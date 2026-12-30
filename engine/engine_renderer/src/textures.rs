@@ -12,11 +12,12 @@ use crate::{
     RendererError,
     device::Device,
     error::VkResultExt,
-    memory::{Buffer, Image},
+    memory::{Image, ImageOptions},
+    uploads::Uploads,
 };
 
 /// Textures that were not used for this many frames are removed.
-const MAX_UNUSED_FRAMES: u64 = 600;
+pub(crate) const MAX_UNUSED_FRAMES: u64 = 600;
 
 /// Colors are stored as the shader writes them, so that sprites blend like in image
 /// editors.
@@ -32,10 +33,6 @@ enum Key {
 /// Loads textures when they are first needed.
 pub(crate) struct SpriteTextures {
     textures: HashMap<Key, Texture>,
-    /// Copies that are not recorded yet.
-    uploads: Vec<Upload>,
-    /// The GPU may be reading these in the current frame.
-    recorded: Vec<Upload>,
     frame: u64,
     layout: vk::DescriptorSetLayout,
     /// For [`Filter::Point`] and [`Filter::Bilinear`].
@@ -51,19 +48,11 @@ struct Texture {
     device: Rc<Device>,
 }
 
-struct Upload {
-    pixels: Buffer,
-    image: Rc<Image>,
-    size: [u32; 2],
-}
-
 impl SpriteTextures {
     pub fn new(device: Rc<Device>) -> Result<Self, RendererError> {
         // Null handles are destroyed without an effect if a step fails.
         let mut textures = Self {
             textures: HashMap::new(),
-            uploads: Vec::new(),
-            recorded: Vec::new(),
             frame: 0,
             layout: vk::DescriptorSetLayout::null(),
             samplers: [vk::Sampler::null(); 2],
@@ -109,26 +98,23 @@ impl SpriteTextures {
 
     /// Call before a frame, when the GPU has finished the last one.
     pub fn begin(&mut self) {
-        self.recorded.clear();
         self.frame += 1;
         let frame = self.frame;
-        let uploads = &self.uploads;
         self.textures.retain(|key, texture| {
             // Every new letter makes a new image, so old ones would pile up.
             let limit = match key {
                 Key::Image(_) => MAX_UNUSED_FRAMES,
                 Key::Glyphs(_) => 1,
             };
-            let is_waiting = || {
-                uploads
-                    .iter()
-                    .any(|upload| Rc::ptr_eq(&upload.image, &texture._image))
-            };
-            frame - texture.last_used <= limit || is_waiting()
+            frame - texture.last_used <= limit
         });
     }
 
-    pub fn get(&mut self, source: &SpriteTexture) -> Result<vk::DescriptorSet, RendererError> {
+    pub fn get(
+        &mut self,
+        source: &SpriteTexture,
+        uploads: &mut Uploads,
+    ) -> Result<vk::DescriptorSet, RendererError> {
         let key = match source {
             SpriteTexture::Image(image) => Key::Image(image.version),
             SpriteTexture::Glyphs(image) => Key::Glyphs(image.version),
@@ -159,28 +145,21 @@ impl SpriteTextures {
                 (pixels, Filter::Bilinear)
             }
         };
-        let texture = self.create(&pixels, filter)?;
+        let texture = self.create(&pixels, filter, uploads)?;
         let set = texture.set;
         self.textures.insert(key, texture);
         Ok(set)
     }
 
-    fn create(&mut self, pixels: &Pixels, filter: Filter) -> Result<Texture, RendererError> {
-        let usage = vk::BufferUsageFlags::TRANSFER_SRC;
-        let mut buffer = Buffer::new(self.device.clone(), usage, pixels.rgba.len())?;
-        buffer.write(usage, &pixels.rgba)?;
-        let image = Rc::new(Image::new(
-            self.device.clone(),
-            vk::Extent2D {
-                width: pixels.size[0],
-                height: pixels.size[1],
-            },
-            FORMAT,
-            vk::SampleCountFlags::TYPE_1,
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-            vk::ImageAspectFlags::COLOR,
-            None,
-        )?);
+    fn create(
+        &self,
+        pixels: &Pixels,
+        filter: Filter,
+        uploads: &mut Uploads,
+    ) -> Result<Texture, RendererError> {
+        let options = ImageOptions::sampled(pixels.size, FORMAT);
+        let image = Rc::new(Image::new(self.device.clone(), options)?);
+        uploads.image(image.clone(), &pixels.rgba, vec![pixels.size], Vec::new())?;
 
         let device = &self.device.raw;
         let sizes = [
@@ -233,80 +212,7 @@ impl SpriteTextures {
         // samplers live longer than all textures.
         unsafe { device.update_descriptor_sets(&writes, &[]) };
 
-        self.uploads.push(Upload {
-            pixels: buffer,
-            image,
-            size: pixels.size,
-        });
         Ok(texture)
-    }
-
-    /// Records copying new textures. Must be called outside of a render pass and before
-    /// they are used. The commands must be submitted.
-    pub fn record_uploads(&mut self, commands: vk::CommandBuffer) {
-        let device = &self.device.raw;
-        let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(vk::ImageAspectFlags::COLOR)
-            .level_count(1)
-            .layer_count(1);
-        for upload in &self.uploads {
-            let barrier = vk::ImageMemoryBarrier::default()
-                .image(upload.image.raw)
-                .subresource_range(range)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
-            let to_target = barrier
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-            let to_shader = barrier
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ);
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .layer_count(1),
-                )
-                .image_extent(vk::Extent3D {
-                    width: upload.size[0],
-                    height: upload.size[1],
-                    depth: 1,
-                });
-            // SAFETY: the command buffer is recording outside of a render pass. The
-            // buffer holds all pixels of the image, and both live until the GPU has
-            // finished the frame.
-            unsafe {
-                device.cmd_pipeline_barrier(
-                    commands,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[to_target],
-                );
-                device.cmd_copy_buffer_to_image(
-                    commands,
-                    upload.pixels.raw,
-                    upload.image.raw,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[region],
-                );
-                device.cmd_pipeline_barrier(
-                    commands,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[to_shader],
-                );
-            }
-        }
-        self.recorded.append(&mut self.uploads);
     }
 }
 

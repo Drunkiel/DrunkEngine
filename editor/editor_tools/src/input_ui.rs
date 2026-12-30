@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use egui::{ComboBox, RichText, Ui};
+use egui::{ComboBox, Ui};
 use engine_editor::{
     EditorContext, SceneEditor,
     engine_input::ActionAsset,
@@ -10,7 +10,7 @@ use engine_editor::{
         ObjectId,
         input::{NotificationBehavior, PlayerInput},
     },
-    theme,
+    theme::{self, icons, kind},
 };
 
 use crate::{
@@ -21,8 +21,7 @@ use crate::{
 /// What is in a file with input actions.
 pub fn file(ui: &mut Ui, ctx: &mut EditorContext<'_>, path: &Path) {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    ui.label(RichText::new(name).strong());
-    ui.separator();
+    theme::item_header(ui, icons::INPUT, kind::INPUT, &name);
     if ui.button("Edit Actions").clicked() {
         ctx.open_window(INPUT_ACTIONS_ID);
     }
@@ -33,10 +32,14 @@ pub fn file(ui: &mut Ui, ctx: &mut EditorContext<'_>, path: &Path) {
     match ActionAsset::parse(&file.text) {
         Ok(asset) => {
             for map in &asset.maps {
-                ui.label(RichText::new(&map.name).strong());
-                for action in &map.actions {
-                    ui.label(format!("    {}", action.name));
-                }
+                theme::group_title(ui, &map.name);
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for action in &map.actions {
+                        let (icon, color) = (icons::EVENT, kind::INPUT);
+                        theme::list_row(ui, icon, color, &action.name, 0, false);
+                    }
+                });
             }
             ui.add_space(6.0);
             ui.weak("Scripts can use a class with the name of the file.");

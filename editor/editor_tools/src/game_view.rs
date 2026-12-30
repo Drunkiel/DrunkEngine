@@ -3,6 +3,7 @@ use engine_editor::{
     EditorContext, EditorWindow, PlayState,
     engine_input::{InputFrame, KeySet, key_number},
     engine_scene::{glam::Vec2, render},
+    theme::{self, icons},
 };
 
 /// Shows the scene through the camera of the game, and passes keyboard and mouse to
@@ -33,13 +34,8 @@ impl EditorWindow for GameView {
         match render::game_view(ctx.scene().scene(), screen) {
             Some(view) => ctx.show_scene(ui, rect, view),
             None => {
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "The scene has no active camera.",
-                    egui::FontId::proportional(12.0),
-                    ui.visuals().text_color(),
-                );
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                theme::empty_state(&mut ui, icons::CAMERA, "The scene has no active camera.");
             }
         }
     }

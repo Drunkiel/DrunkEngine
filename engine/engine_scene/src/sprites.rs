@@ -751,7 +751,10 @@ mod tests {
     }
 
     fn geometry(scene: &Scene) -> SpriteGeometry {
-        game_view(scene, vec2(200.0, 100.0)).unwrap().sprites
+        game_view(scene, vec2(200.0, 100.0))
+            .unwrap()
+            .contents
+            .sprites
     }
 
     #[test]

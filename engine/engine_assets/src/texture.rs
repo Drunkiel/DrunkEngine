@@ -1,9 +1,14 @@
 use std::{
+    fs,
+    io::Cursor,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use image::{ImageReader, RgbaImage, imageops::FilterType};
+use image::{DynamicImage, ImageFormat, ImageReader, RgbaImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 
 use crate::{AssetId, builtin};
@@ -177,6 +182,8 @@ pub const WHOLE_TEXTURE: u32 = 0;
 #[derive(Clone, Debug)]
 enum Source {
     File(PathBuf),
+    /// Inside of a model.
+    Embedded(Arc<[u8]>),
     /// Drawn by the engine.
     Builtin,
 }
@@ -203,6 +210,39 @@ pub struct Pixels {
     pub rgba: Vec<u8>,
 }
 
+/// Colors for calculations with light.
+pub struct LinearPixels {
+    pub size: [u32; 2],
+    /// Red, green and blue, rows from the top.
+    pub colors: Vec<[f32; 3]>,
+}
+
+fn to_linear(value: f32) -> f32 {
+    if value <= 0.040_45 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn memory_reader(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>, String> {
+    ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| error.to_string())
+}
+
+fn read_size<R: std::io::BufRead + std::io::Seek>(
+    reader: ImageReader<R>,
+) -> Result<[u32; 2], String> {
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|error| error.to_string())?;
+    if width == 0 || height == 0 {
+        return Err("the image is empty".to_owned());
+    }
+    Ok([width, height])
+}
+
 impl Pixels {
     pub fn alpha(&self, x: u32, y: u32) -> u8 {
         let index = (y as usize * self.size[0] as usize + x as usize) * 4 + 3;
@@ -217,25 +257,22 @@ impl TextureAsset {
         path: PathBuf,
         settings: TextureSettings,
     ) -> Result<Self, String> {
-        let (width, height) = ImageReader::open(&path)
+        let reader = ImageReader::open(&path)
             .and_then(ImageReader::with_guessed_format)
-            .map_err(|error| error.to_string())?
-            .into_dimensions()
             .map_err(|error| error.to_string())?;
-        if width == 0 || height == 0 {
-            return Err("the image is empty".to_owned());
-        }
+        let size = read_size(reader)?;
         let name = path
             .file_stem()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        Ok(Self::new(
-            id,
-            name,
-            [width, height],
-            settings,
-            Source::File(path),
-        ))
+        Ok(Self::new(id, name, size, settings, Source::File(path)))
+    }
+
+    /// An image inside of a model. It has no id of its own.
+    pub(crate) fn embedded(name: String, bytes: Vec<u8>) -> Result<Self, String> {
+        let size = read_size(memory_reader(&bytes)?)?;
+        let source = Source::Embedded(bytes.into());
+        Ok(Self::new(0, name, size, TextureSettings::default(), source))
     }
 
     pub(crate) fn builtin(
@@ -265,25 +302,77 @@ impl TextureAsset {
         }
     }
 
-    /// `None` for images of the engine.
+    /// `None` for images of the engine and in models.
     pub fn path(&self) -> Option<&PathBuf> {
         match &self.source {
             Source::File(path) => Some(path),
-            Source::Builtin => None,
+            Source::Embedded(_) | Source::Builtin => None,
         }
+    }
+
+    /// Whether colors in the image can be brighter than white, as in pictures of the sky.
+    pub fn is_hdr(&self) -> bool {
+        self.path().is_some_and(|path| {
+            ImageFormat::from_path(path).is_ok_and(|format| format == ImageFormat::Hdr)
+        })
+    }
+
+    /// The decoded image, or `None` for images of the engine.
+    fn decode(&self) -> Result<Option<DynamicImage>, String> {
+        let bytes;
+        let data: &[u8] = match &self.source {
+            Source::File(path) => {
+                bytes = fs::read(path).map_err(|error| error.to_string())?;
+                &bytes
+            }
+            Source::Embedded(bytes) => bytes,
+            Source::Builtin => return Ok(None),
+        };
+        let mut reader = memory_reader(data)?;
+        // The contents of TGA files do not tell what they are.
+        if let (None, Some(path)) = (reader.format(), self.path())
+            && let Ok(format) = ImageFormat::from_path(path)
+        {
+            reader.set_format(format);
+        }
+        let image = reader.decode().map_err(|error| error.to_string())?;
+        Ok(Some(image))
+    }
+
+    /// Decodes the image to linear colors without a limit, made smaller like in
+    /// [`load`](Self::load).
+    pub fn load_linear(&self, max_side: u32) -> Result<LinearPixels, String> {
+        let image = self.decode()?.ok_or("the engine has no such image")?;
+        let is_hdr = matches!(
+            image,
+            DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_)
+        );
+        let longest = image.width().max(image.height());
+        let image = if longest > max_side {
+            image.resize(max_side, max_side, FilterType::Triangle)
+        } else {
+            image
+        };
+        let image = image.into_rgb32f();
+        let size = [image.width(), image.height()];
+        let mut colors = image.into_raw();
+        if !is_hdr {
+            for value in &mut colors {
+                *value = to_linear(*value);
+            }
+        }
+        Ok(LinearPixels {
+            size,
+            colors: colors.as_chunks().0.to_vec(),
+        })
     }
 
     /// Decodes the image. It becomes smaller if one of its sides is longer than
     /// `max_side`.
     pub fn load(&self, max_side: u32) -> Result<Pixels, String> {
-        let Source::File(path) = &self.source else {
+        let Some(image) = self.decode()? else {
             return Ok(builtin::draw(self.id, self.size));
         };
-        let image = ImageReader::open(path)
-            .and_then(ImageReader::with_guessed_format)
-            .map_err(|error| error.to_string())?
-            .decode()
-            .map_err(|error| error.to_string())?;
         let longest = image.width().max(image.height());
         let image: RgbaImage = if longest > max_side {
             image

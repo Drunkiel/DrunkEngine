@@ -33,6 +33,10 @@ pub enum EditorCommand {
     /// Asks what to do with unsaved changes first.
     OpenScene(PathBuf),
     SaveScene,
+    /// Opens a prefab for editing. The scene waits with its changes until it is closed.
+    OpenPrefab(PathBuf),
+    /// Goes back to the scene. Asks what to do with unsaved changes first.
+    ClosePrefab,
     /// Asks what to do with unsaved changes first.
     Exit,
 }
@@ -147,7 +151,7 @@ impl EditorContext<'_> {
     /// Draws a page of project settings. Does nothing without an open project.
     pub fn show_settings_page(&mut self, id: &str, ui: &mut Ui) {
         if let Some(project) = self.project.as_deref_mut() {
-            self.settings.show(id, ui, project);
+            self.settings.show(id, ui, project, self.scene);
         }
     }
 

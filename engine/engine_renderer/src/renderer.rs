@@ -170,6 +170,11 @@ impl Renderer {
         }
     }
 
+    /// Whether images for scenes are being loaded. Draw again soon to show them.
+    pub fn is_loading(&self) -> bool {
+        self.scenes.as_ref().is_some_and(ScenePass::is_loading)
+    }
+
     /// The scenes of the last frame.
     pub fn stats(&self) -> RenderStats {
         self.scenes

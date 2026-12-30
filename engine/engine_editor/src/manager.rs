@@ -9,7 +9,11 @@ use egui_dock::{DockArea, DockState, NodeIndex, NodePath, TabViewer};
 
 use crate::{
     EditorCommand, EditorEvent, EditorWindow, HostId, Placement, WindowInstanceId, WindowRegistry,
-    context::Services, theme,
+    context::Services,
+    theme::{
+        self,
+        icons::{self, Icon},
+    },
 };
 
 const DEFAULT_DETACHED_SIZE: Vec2 = vec2(900.0, 560.0);
@@ -18,6 +22,7 @@ struct OpenWindow {
     window: Box<dyn EditorWindow>,
     window_id: String,
     title: String,
+    icon: Icon,
     placement: Placement,
     has_margin: bool,
     /// Distinguishes instances of the same window in tab titles, from 1.
@@ -134,6 +139,7 @@ impl WindowManager {
             window,
             window_id: window_id.to_owned(),
             title: descriptor.title.clone(),
+            icon: descriptor.icon,
             placement: descriptor.placement,
             has_margin: descriptor.has_margin,
             ordinal,
@@ -246,9 +252,8 @@ impl WindowManager {
             return;
         };
         if host.dock.iter_all_tabs().next().is_none() {
-            ui.centered_and_justified(|ui| {
-                ui.label("No windows are docked here. Use the Window menu to open one.");
-            });
+            let text = "No windows are docked here. Use the Window menu to open one.";
+            theme::empty_state(ui, icons::WINDOW, text);
             return;
         }
 
@@ -452,7 +457,7 @@ impl WindowManager {
                 main.split_left(root, 0.2, vec![instance]);
             }
             Placement::Right => {
-                main.split_right(root, 0.8, vec![instance]);
+                main.split_right(root, 0.77, vec![instance]);
             }
             Placement::Bottom => {
                 main.split_below(root, 0.7, vec![instance]);
@@ -505,7 +510,7 @@ impl TabViewer for Viewer<'_, '_> {
 
     fn title(&mut self, tab: &mut Self::Tab) -> WidgetText {
         match self.windows.get(tab) {
-            Some(open) => open.full_title().into(),
+            Some(open) => theme::tab_title(&open.full_title()).into(),
             None => "Closed".into(),
         }
     }
@@ -520,8 +525,8 @@ impl TabViewer for Viewer<'_, '_> {
     }
 
     fn on_tab_button(&mut self, tab: &mut Self::Tab, response: &Response) {
-        if self.focused == Some(*tab) {
-            theme::paint_focused_tab(response);
+        if let Some(open) = self.windows.get(tab) {
+            theme::paint_tab(response, open.icon, self.focused == Some(*tab));
         }
         if response.middle_clicked() {
             self.commands.push(EditorCommand::CloseWindow(*tab));

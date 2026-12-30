@@ -17,6 +17,7 @@ internal unsafe struct ManagedFunctions
     public delegate* unmanaged<void> FixedUpdate;
     public delegate* unmanaged<CollisionMessage*, int, void> SendCollisions;
     public delegate* unmanaged<void> Update;
+    public delegate* unmanaged<byte*, int, void> SendAnimationEvents;
     public delegate* unmanaged<void> LateUpdate;
     public delegate* unmanaged<void> Stop;
     public delegate* unmanaged<ulong, void> SaveValues;
@@ -65,6 +66,7 @@ internal static unsafe class Bootstrap
             FixedUpdate = &FixedUpdate,
             SendCollisions = &SendCollisions,
             Update = &Update,
+            SendAnimationEvents = &SendAnimationEvents,
             LateUpdate = &LateUpdate,
             Stop = &Stop,
             SaveValues = &SaveValues,
@@ -113,6 +115,17 @@ internal static unsafe class Bootstrap
 
     [UnmanagedCallersOnly]
     private static void Update() => Guard(ScriptRunner.Update);
+
+    [UnmanagedCallersOnly]
+    private static void SendAnimationEvents(byte* json, int length)
+    {
+        string text = Text(json, length);
+        Guard(() =>
+        {
+            using JsonDocument document = JsonDocument.Parse(text);
+            AnimatorCalls.SendEvents(document.RootElement);
+        });
+    }
 
     [UnmanagedCallersOnly]
     private static void LateUpdate() => Guard(ScriptRunner.LateUpdate);

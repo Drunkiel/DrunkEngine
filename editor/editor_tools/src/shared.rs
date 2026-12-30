@@ -1,7 +1,7 @@
 //! What the selected objects have in common, for the Inspector.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -30,6 +30,9 @@ pub struct Shared {
     pub scripts: Vec<String>,
     /// Whether some objects have something that others do not.
     pub has_hidden: bool,
+    /// Components and scripts that are not as in the prefab of the object, see
+    /// `prefab_ui::InstanceInspector::changed_parts`.
+    pub changed_parts: HashSet<String>,
     component_differences: HashMap<&'static str, Mixed>,
     script_differences: HashMap<String, Mixed>,
 }
@@ -54,6 +57,11 @@ impl Shared {
     pub fn refresh(&mut self) {
         self.revision = None;
         self.time = None;
+    }
+
+    /// `kind` is `components` or `scripts`.
+    pub fn is_changed(&self, kind: &str, id: &str) -> bool {
+        self.changed_parts.contains(&format!("{kind}/{id}"))
     }
 
     pub fn component(&self, id: &str) -> Mixed {

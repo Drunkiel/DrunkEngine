@@ -7,8 +7,8 @@ use std::{
 };
 
 use egui::{
-    Frame, Id, Key, KeyboardShortcut, Label, Modal, Modifiers, Panel, Ui,
-    containers::menu::MenuBar, vec2,
+    Id, Key, KeyboardShortcut, Label, Modal, Modifiers, Panel, Rect, Ui, containers::menu::MenuBar,
+    pos2, vec2,
 };
 use engine_core::EngineContext;
 use engine_project::{Project, ProjectError, assets, sections::TagsAndLayers};
@@ -24,7 +24,10 @@ use crate::{
     preferences::{self, Preferences},
     project_dialog::{DialogResult, ProjectDialog, ProjectRequest},
     scene_editor::GameSettings,
-    theme,
+    theme::{
+        self,
+        icons::{self, Icon},
+    },
     window::DEFAULT_MENU,
 };
 
@@ -38,6 +41,9 @@ const SCRIPT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Another OS window advances the game if the responsible one has not been drawn for
 /// this long, for example because it is minimized.
 const HOST_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The height of the menus and the controls of the game.
+const BAR_HEIGHT: f32 = 26.0;
 
 const EDIT_MENU: &str = "Edit";
 const SCENES_FOLDER: &str = "Scenes";
@@ -82,6 +88,8 @@ pub struct Editor {
     preferences_path: Option<PathBuf>,
     save_at: Option<Instant>,
     exit_requested: bool,
+    /// The user wants to play as soon as the prefab is closed.
+    play_after_closing: bool,
 }
 
 /// What a menu asks for. Applied after the menu has been drawn.
@@ -109,6 +117,11 @@ enum MenuAction {
 enum SceneChange {
     New,
     Open(PathBuf),
+    OpenPrefab(PathBuf),
+    /// Back to the scene, and starts the game if `play` is true.
+    ClosePrefab {
+        play: bool,
+    },
     Project(ProjectRequest),
     Exit,
 }
@@ -145,6 +158,7 @@ impl Editor {
             preferences_path,
             save_at: None,
             exit_requested: false,
+            play_after_closing: false,
         }
     }
 
@@ -201,23 +215,24 @@ impl Editor {
         self.run_game(host, ui);
 
         if host == HostId::MAIN {
-            Panel::top("editor_menu")
-                .frame(theme::app_bar_frame())
-                .show_separator_line(false)
-                .show(ui, |ui| self.menu_bar(ui, &mut actions));
-            Panel::top("editor_play_bar")
+            Panel::top("editor_bar")
                 .frame(theme::app_bar_frame())
                 .show_separator_line(false)
                 .resizable(false)
-                .show(ui, |ui| self.play_bar(ui, &mut actions));
+                .show(ui, |ui| self.top_bar(ui, &mut actions));
             Panel::bottom("editor_status")
                 .frame(theme::app_bar_frame())
                 .show_separator_line(false)
                 .resizable(false)
                 .show(ui, |ui| status_bar(ui, engine));
         }
+        if self.scene.update_audio() {
+            ui.ctx().request_repaint();
+        }
+        self.scene.show_animation();
         let (windows, mut services) = self.windows_and_services(engine);
         windows.show(host, ui, &mut services);
+        self.scene.hide_animation();
         if host == HostId::MAIN {
             self.show_dialogs(ui);
         }
@@ -228,6 +243,9 @@ impl Editor {
             // Applying an action changes what is on screen.
             ui.ctx().request_repaint();
             self.apply(action, engine);
+        }
+        if mem::take(&mut self.play_after_closing) {
+            self.apply(MenuAction::Play, engine);
         }
         let (windows, mut services) = self.windows_and_services(engine);
         windows.dispatch_events(&mut services);
@@ -276,6 +294,9 @@ impl Editor {
     /// The title of the main window without the name of the application.
     pub fn title(&self) -> String {
         let mut title = self.scene.name();
+        if self.scene.is_prefab_open() {
+            title += " (Prefab)";
+        }
         if self.scene.is_dirty() {
             title.push('*');
         }
@@ -424,6 +445,9 @@ impl Editor {
     }
 
     fn remember_scene(&mut self) {
+        if self.scene.is_prefab_open() {
+            return;
+        }
         if let (Some(project), Some(scene)) = (&self.project, self.scene.path()) {
             self.preferences
                 .last_scenes
@@ -437,7 +461,9 @@ impl Editor {
         // The changes made by a running game are never saved.
         self.scene.stop();
         self.scene.record_changes();
-        if self.scene.is_dirty() {
+        // Opening a prefab does not close the scene.
+        let is_kept = matches!(change, SceneChange::OpenPrefab(_)) && !self.scene.is_prefab_open();
+        if self.scene.is_dirty() && !is_kept {
             self.unconfirmed = Some(change);
         } else {
             self.change_scene_now(change);
@@ -445,7 +471,21 @@ impl Editor {
     }
 
     fn change_scene_now(&mut self, change: SceneChange) {
+        if self.scene.is_prefab_open() && !matches!(change, SceneChange::OpenPrefab(_)) {
+            self.scene.close_prefab();
+            if !matches!(change, SceneChange::ClosePrefab { .. }) {
+                // The scene can have changes, too.
+                self.change_scene(change);
+                return;
+            }
+        }
         match change {
+            SceneChange::OpenPrefab(path) => {
+                if let Err(error) = self.scene.open_prefab(&path) {
+                    log::error!("could not open the prefab: {error}");
+                }
+            }
+            SceneChange::ClosePrefab { play } => self.play_after_closing |= play,
             SceneChange::New => {
                 let path = self.scenes_folder().map(|folder| {
                     assets::unused_path(&folder, "New Scene", Some(assets::SCENE_EXTENSION))
@@ -491,9 +531,13 @@ impl Editor {
             time: project.settings.get().unwrap_or_default(),
             input: project.settings.get().unwrap_or_default(),
             physics: project.settings.get().unwrap_or_default(),
+            physics_2d: project.settings.get().unwrap_or_default(),
             graphics: project.settings.get().unwrap_or_default(),
+            audio: project.settings.get().unwrap_or_default(),
+            mixer: project.settings.get().unwrap_or_default(),
             layers: layers.layers,
             sorting_layers: layers.sorting_layers,
+            presets: project.settings.get().unwrap_or_default(),
         }
     }
 
@@ -591,6 +635,10 @@ impl Editor {
                 self.scene.create(template, None);
             }
             MenuAction::Play => match self.scene.play_state() {
+                PlayState::Stopped if self.scene.is_prefab_open() => {
+                    // The game consists of the scene.
+                    self.change_scene(SceneChange::ClosePrefab { play: true });
+                }
                 PlayState::Stopped => {
                     let settings = self.game_settings();
                     self.scene.set_settings(settings);
@@ -604,6 +652,7 @@ impl Editor {
                 PlayState::Paused => self.scene.play(),
                 PlayState::Stopped => {}
             },
+            MenuAction::Step if self.scene.is_prefab_open() => {}
             MenuAction::Step => {
                 let settings = self.game_settings();
                 self.scene.set_settings(settings);
@@ -623,6 +672,10 @@ impl Editor {
             EditorCommand::OpenScene(path) => self.change_scene(SceneChange::Open(path)),
             EditorCommand::SaveScene => {
                 self.save_scene();
+            }
+            EditorCommand::OpenPrefab(path) => self.change_scene(SceneChange::OpenPrefab(path)),
+            EditorCommand::ClosePrefab => {
+                self.change_scene(SceneChange::ClosePrefab { play: false });
             }
             EditorCommand::Exit => self.request_exit(),
         }
@@ -679,18 +732,21 @@ impl Editor {
         }
         // Without a project there is no place to save to.
         let can_save = self.scene.path().is_some() || self.project.is_some();
-        let frame = Frame::popup(&ui.ctx().global_style()).inner_margin(10);
+        let frame = theme::dialog_frame(&ui.ctx().global_style());
         let modal = Modal::new(Id::new("unsaved_changes"))
             .frame(frame)
             .show(ui.ctx(), |ui| {
                 ui.set_width(360.0);
                 ui.heading("Unsaved Changes");
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 ui.label(if can_save {
-                    format!(
-                        "The scene `{}` has changes that are not saved.",
-                        self.scene.name()
-                    )
+                    let kind = if self.scene.is_prefab_open() {
+                        "prefab"
+                    } else {
+                        "scene"
+                    };
+                    let name = self.scene.name();
+                    format!("The {kind} `{name}` has changes that are not saved.")
                 } else {
                     "The scene will be lost, because it does not belong to a project.".to_owned()
                 });
@@ -774,90 +830,159 @@ impl Editor {
         });
     }
 
-    fn menu_bar(&self, ui: &mut Ui, actions: &mut Vec<MenuAction>) {
-        MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                theme::style_menu(ui);
-                self.file_menu(ui, actions);
-            });
-            ui.menu_button(EDIT_MENU, |ui| {
-                theme::style_menu(ui);
-                self.edit_menu(ui, actions);
-            });
-            ui.menu_button("GameObject", |ui| {
-                if let Some(template) = object_menu(ui) {
-                    actions.push(MenuAction::Create(template));
-                }
-            });
-            // Menus appear in the order in which windows first use them, except
-            // for the default one, which is last.
-            let mut menus: Vec<&str> = Vec::new();
-            for descriptor in self.registry.descriptors() {
-                let menu = descriptor.menu.as_str();
-                if ![DEFAULT_MENU, EDIT_MENU].contains(&menu) && !menus.contains(&menu) {
-                    menus.push(menu);
-                }
-            }
-            menus.push(DEFAULT_MENU);
-            for menu in menus {
-                ui.menu_button(menu, |ui| {
-                    theme::style_menu(ui);
-                    self.window_menu(ui, menu, actions);
-                });
+    /// The menus on the left, the controls of the game in the middle.
+    fn top_bar(&self, ui: &mut Ui, actions: &mut Vec<MenuAction>) {
+        let bar = ui.available_rect_before_wrap();
+        let menus = MenuBar::new()
+            .ui(ui, |ui| {
+                ui.set_min_height(BAR_HEIGHT);
+                self.menus(ui, actions);
+                ui.cursor().left()
+            })
+            .inner;
+        let bar = bar.with_max_y(bar.top() + BAR_HEIGHT);
+        self.play_controls(ui, bar, menus, actions);
+    }
+
+    fn menus(&self, ui: &mut Ui, actions: &mut Vec<MenuAction>) {
+        ui.menu_button("File", |ui| {
+            theme::style_menu(ui);
+            self.file_menu(ui, actions);
+        });
+        ui.menu_button(EDIT_MENU, |ui| {
+            theme::style_menu(ui);
+            self.edit_menu(ui, actions);
+        });
+        ui.menu_button("GameObject", |ui| {
+            if let Some(template) = object_menu(ui) {
+                actions.push(MenuAction::Create(template));
             }
         });
+        // Menus appear in the order in which windows first use them, except
+        // for the default one, which is last.
+        let mut menus: Vec<&str> = Vec::new();
+        for descriptor in self.registry.descriptors() {
+            let menu = descriptor.menu.as_str();
+            if ![DEFAULT_MENU, EDIT_MENU].contains(&menu) && !menus.contains(&menu) {
+                menus.push(menu);
+            }
+        }
+        menus.push(DEFAULT_MENU);
+        for menu in menus {
+            ui.menu_button(menu, |ui| {
+                theme::style_menu(ui);
+                self.window_menu(ui, menu, actions);
+            });
+        }
     }
 
     fn file_menu(&self, ui: &mut Ui, actions: &mut Vec<MenuAction>) {
-        let mut item = |ui: &mut Ui, title: &str, shortcut, enabled, action| {
-            if theme::menu_action(ui, title, shortcut, enabled) {
+        let mut item = |ui: &mut Ui, icon: Icon, title: &str, shortcut, enabled, action| {
+            if theme::menu_action(ui, Some(icon), title, shortcut, enabled) {
                 actions.push(action);
             }
         };
         let has_project = self.project.is_some();
-        item(ui, "New Scene", None, has_project, MenuAction::NewScene);
-        item(ui, "Save", Some(&SAVE), has_project, MenuAction::Save);
+        item(
+            ui,
+            icons::SCENE,
+            "New Scene",
+            None,
+            has_project,
+            MenuAction::NewScene,
+        );
+        item(
+            ui,
+            icons::SAVE,
+            "Save",
+            Some(&SAVE),
+            has_project,
+            MenuAction::Save,
+        );
         ui.separator();
-        item(ui, "New Project…", None, true, MenuAction::NewProject);
-        item(ui, "Open Project…", None, true, MenuAction::OpenProject);
+        item(
+            ui,
+            icons::PLUS,
+            "New Project…",
+            None,
+            true,
+            MenuAction::NewProject,
+        );
+        item(
+            ui,
+            icons::OPEN,
+            "Open Project…",
+            None,
+            true,
+            MenuAction::OpenProject,
+        );
         ui.add_enabled_ui(!self.preferences.recent_projects.is_empty(), |ui| {
-            ui.menu_button("Open Recent", |ui| {
-                theme::style_menu(ui);
+            theme::submenu(ui, icons::CLOCK, theme::TEXT, "Open Recent", |ui| {
                 for path in &self.preferences.recent_projects {
                     let title = path.display().to_string();
-                    item(ui, &title, None, true, MenuAction::OpenRecent(path.clone()));
+                    item(
+                        ui,
+                        icons::FOLDER,
+                        &title,
+                        None,
+                        true,
+                        MenuAction::OpenRecent(path.clone()),
+                    );
                 }
             });
         });
         ui.separator();
         let exit = MenuAction::Command(EditorCommand::Exit);
-        item(ui, "Exit", None, true, exit);
+        item(ui, icons::EXIT, "Exit", None, true, exit);
     }
 
     fn edit_menu(&self, ui: &mut Ui, actions: &mut Vec<MenuAction>) {
-        let mut item = |ui: &mut Ui, title: &str, shortcut, enabled, action| {
-            if theme::menu_action(ui, title, shortcut, enabled) {
+        let mut item = |ui: &mut Ui, icon: Icon, title: &str, shortcut, enabled, action| {
+            if theme::menu_action(ui, Some(icon), title, shortcut, enabled) {
                 actions.push(action);
             }
         };
         let (undo, redo) = (self.scene.can_undo(), self.scene.can_redo());
-        item(ui, "Undo", Some(&UNDO), undo, MenuAction::Undo);
-        item(ui, "Redo", Some(&REDO), redo, MenuAction::Redo);
+        item(ui, icons::UNDO, "Undo", Some(&UNDO), undo, MenuAction::Undo);
+        item(ui, icons::REDO, "Redo", Some(&REDO), redo, MenuAction::Redo);
         ui.separator();
         let selected = self.scene.selection().is_some();
         let paste = self.scene.can_paste();
-        item(ui, "Copy", Some(&COPY), selected, MenuAction::Copy);
-        item(ui, "Paste", Some(&PASTE), paste, MenuAction::Paste);
         item(
             ui,
+            icons::COPY,
+            "Copy",
+            Some(&COPY),
+            selected,
+            MenuAction::Copy,
+        );
+        item(
+            ui,
+            icons::PASTE,
+            "Paste",
+            Some(&PASTE),
+            paste,
+            MenuAction::Paste,
+        );
+        item(
+            ui,
+            icons::DUPLICATE,
             "Duplicate",
             Some(&DUPLICATE),
             selected,
             MenuAction::Duplicate,
         );
-        item(ui, "Delete", None, selected, MenuAction::Delete);
         item(
             ui,
+            icons::TRASH,
+            "Delete",
+            None,
+            selected,
+            MenuAction::Delete,
+        );
+        item(
+            ui,
+            icons::SELECT_ALL,
             "Select All",
             Some(&SELECT_ALL),
             true,
@@ -867,34 +992,35 @@ impl Editor {
         self.window_menu(ui, EDIT_MENU, actions);
     }
 
-    /// Play, Pause and Step in the middle of the bar.
-    fn play_bar(&self, ui: &mut Ui, actions: &mut Vec<MenuAction>) {
+    /// Play, Pause and Step in the middle of the bar, and the state of the game on its
+    /// right.
+    fn play_controls(&self, ui: &mut Ui, bar: Rect, menus_end: f32, actions: &mut Vec<MenuAction>) {
         let state = self.scene.play_state();
-        let size = vec2(32.0, 20.0);
-        let (bar, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), size.y), egui::Sense::hover());
-        let left = bar.center_top() - vec2(size.x * 1.5 + 1.0, 0.0);
+        let size = vec2(34.0, BAR_HEIGHT);
+        let width = size.x * 3.0;
+        // Not above the menus in narrow windows.
+        let left = (bar.center().x - width / 2.0).max(menus_end + 16.0);
+        let group = Rect::from_min_size(pos2(left, bar.top()), vec2(width, size.y));
+        ui.painter()
+            .rect_filled(group, theme::CORNER, theme::WINDOW);
         let buttons = [
             (
-                theme::PlayIcon::Play,
+                icons::PLAY,
+                state != PlayState::Stopped,
                 "Play or stop (Ctrl+P)",
                 MenuAction::Play,
             ),
             (
-                theme::PlayIcon::Pause,
+                icons::PAUSE,
+                state == PlayState::Paused,
                 "Pause (Ctrl+Shift+P)",
                 MenuAction::Pause,
             ),
-            (theme::PlayIcon::Step, "Run one step", MenuAction::Step),
+            (icons::STEP, false, "Run one step", MenuAction::Step),
         ];
-        for (index, (icon, tooltip, action)) in buttons.into_iter().enumerate() {
-            let offset = vec2(index as f32 * (size.x + 1.0), 0.0);
-            let rect = egui::Rect::from_min_size(left + offset, size);
-            let checked = match icon {
-                theme::PlayIcon::Play => state != PlayState::Stopped,
-                theme::PlayIcon::Pause => state == PlayState::Paused,
-                theme::PlayIcon::Step => false,
-            };
+        for (index, (icon, checked, tooltip, action)) in buttons.into_iter().enumerate() {
+            let offset = vec2(index as f32 * size.x, 0.0);
+            let rect = Rect::from_min_size(group.min + offset, size);
             let response = theme::play_button(ui, rect, icon, checked).on_hover_text(tooltip);
             if response.clicked() {
                 actions.push(action);
@@ -907,11 +1033,12 @@ impl Editor {
             _ => Some("Changes made while playing are undone when you stop"),
         };
         if let Some(note) = note {
-            ui.painter().text(
-                bar.right_center(),
+            let rest = bar.with_min_x(group.right() + 16.0);
+            ui.painter_at(rest).text(
+                rest.right_center(),
                 egui::Align2::RIGHT_CENTER,
                 note,
-                egui::FontId::proportional(11.0),
+                egui::FontId::proportional(12.0),
                 theme::WARNING,
             );
         }
@@ -928,8 +1055,7 @@ impl Editor {
             }
         }
         for category in categories {
-            ui.menu_button(category, |ui| {
-                theme::style_menu(ui);
+            theme::submenu(ui, icons::FOLDER, theme::TEXT_WEAK, category, |ui| {
                 for descriptor in descriptors() {
                     if descriptor.category.as_deref() == Some(category) {
                         self.window_entry(ui, descriptor, actions);
@@ -952,7 +1078,8 @@ impl Editor {
         } else {
             self.windows.instances_of(&descriptor.id).next()
         };
-        if theme::menu_item(ui, &descriptor.title, open.is_some()).clicked() {
+        let entry = theme::menu_toggle(ui, descriptor.icon, &descriptor.title, open.is_some());
+        if entry.clicked() {
             actions.push(MenuAction::Command(match open {
                 Some(instance) => EditorCommand::CloseWindow(instance),
                 None => EditorCommand::OpenWindow(descriptor.id.clone()),
@@ -979,6 +1106,8 @@ fn status_bar(ui: &mut Ui, engine: &EngineContext) {
 
 fn engine_components() -> ComponentRegistry {
     let mut components = ComponentRegistry::with_engine_components();
+    engine_animation::register_functions(&mut components);
+    engine_audio::register_functions(&mut components);
     engine_physics::register_functions(&mut components);
     components
 }
@@ -1051,8 +1180,8 @@ mod tests {
         let main = editor.scenes_folder().unwrap().join("Main.scene");
         editor.apply_command(EditorCommand::OpenScene(main), &engine);
         assert_eq!(editor.title(), "Main - Game");
-        // Camera, light and the empty object.
-        assert_eq!(editor.scene.scene().siblings(None).len(), 3);
+        // Camera, light, sky and the empty object.
+        assert_eq!(editor.scene.scene().siblings(None).len(), 4);
         editor.request_exit();
         assert!(editor.exit_requested());
         std::fs::remove_dir_all(&folder).unwrap();

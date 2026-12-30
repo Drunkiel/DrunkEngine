@@ -3,7 +3,11 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use log::{Level, LevelFilter, Log, Metadata, Record, SetLoggerError};
@@ -11,19 +15,44 @@ use log::{Level, LevelFilter, Log, Metadata, Record, SetLoggerError};
 const DEFAULT_CAPACITY: usize = 1000;
 
 /// Libraries whose informational messages are of no use to users of the engine.
-const LIBRARIES: [&str; 1] = ["winit"];
+const LIBRARIES: [(&str, LevelFilter); 2] = [
+    ("winit", LevelFilter::Warn),
+    // Warns about harmless things in files.
+    ("symphonia", LevelFilter::Error),
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogEntry {
+    /// Counts all entries since the program started.
+    pub number: u64,
     pub level: Level,
     pub target: String,
     pub message: String,
+    /// When it was logged last, after the log was created.
+    pub time: Duration,
+    /// How often it was logged in a row.
+    pub count: usize,
+}
+
+impl LogEntry {
+    pub fn new(level: Level, target: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            number: 0,
+            level,
+            target: target.into(),
+            message: message.into(),
+            time: Duration::ZERO,
+            count: 1,
+        }
+    }
 }
 
 /// Bounded log history. Clones share the same storage.
 #[derive(Clone, Debug)]
 pub struct LogBuffer {
     entries: Arc<Mutex<VecDeque<LogEntry>>>,
+    next_number: Arc<AtomicU64>,
+    created_at: Instant,
     capacity: usize,
 }
 
@@ -38,12 +67,25 @@ impl LogBuffer {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: Arc::default(),
+            next_number: Arc::default(),
+            created_at: Instant::now(),
             capacity: capacity.max(1),
         }
     }
 
-    pub fn push(&self, entry: LogEntry) {
+    /// An entry that is the same as the last one only increases its count.
+    pub fn push(&self, mut entry: LogEntry) {
+        entry.time = self.created_at.elapsed();
         let mut entries = self.lock();
+        if let Some(last) = entries.back_mut()
+            && (last.level, &last.target, &last.message)
+                == (entry.level, &entry.target, &entry.message)
+        {
+            last.count += 1;
+            last.time = entry.time;
+            return;
+        }
+        entry.number = self.next_number.fetch_add(1, Ordering::Relaxed);
         if entries.len() == self.capacity {
             entries.pop_front();
         }
@@ -58,8 +100,13 @@ impl LogBuffer {
         self.lock().back().cloned()
     }
 
+    /// Repeated entries count as often as they were logged.
     pub fn count(&self, filter: impl Fn(&LogEntry) -> bool) -> usize {
-        self.lock().iter().filter(|e| filter(e)).count()
+        self.lock()
+            .iter()
+            .filter(|e| filter(e))
+            .map(|e| e.count)
+            .sum()
     }
 
     /// Copies the entries accepted by `filter`, oldest first.
@@ -81,14 +128,10 @@ struct EngineLogger {
 
 impl Log for EngineLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        let is_library = LIBRARIES
+        let library = LIBRARIES
             .iter()
-            .any(|library| metadata.target().starts_with(library));
-        let limit = if is_library {
-            LevelFilter::Warn
-        } else {
-            LevelFilter::Trace
-        };
+            .find(|(library, _)| metadata.target().starts_with(library));
+        let limit = library.map_or(LevelFilter::Trace, |(_, limit)| *limit);
         metadata.level() <= limit.min(log::max_level())
     }
 
@@ -102,11 +145,11 @@ impl Log for EngineLogger {
             record.target(),
             record.args()
         );
-        self.buffer.push(LogEntry {
-            level: record.level(),
-            target: record.target().to_owned(),
-            message: record.args().to_string(),
-        });
+        self.buffer.push(LogEntry::new(
+            record.level(),
+            record.target(),
+            record.args().to_string(),
+        ));
     }
 
     fn flush(&self) {}
@@ -126,11 +169,7 @@ mod tests {
     use super::*;
 
     fn entry(level: Level, message: &str) -> LogEntry {
-        LogEntry {
-            level,
-            target: "test".to_owned(),
-            message: message.to_owned(),
-        }
+        LogEntry::new(level, "test", message)
     }
 
     #[test]
@@ -155,11 +194,23 @@ mod tests {
         clone.push(entry(Level::Error, "error"));
 
         let errors = buffer.snapshot(|e| e.level == Level::Error);
-        assert_eq!(errors, [entry(Level::Error, "error")]);
-        assert_eq!(buffer.last(), Some(entry(Level::Error, "error")));
+        assert_eq!((errors.len(), errors[0].message.as_str()), (1, "error"));
+        assert_eq!(buffer.last(), Some(errors[0].clone()));
         assert_eq!(buffer.count(|e| e.level == Level::Info), 1);
 
         buffer.clear();
         assert!(clone.snapshot(|_| true).is_empty());
+    }
+
+    #[test]
+    fn repeated_entries_are_counted() {
+        let buffer = LogBuffer::default();
+        for message in ["a", "b", "b", "b", "a"] {
+            buffer.push(entry(Level::Info, message));
+        }
+        buffer.push(entry(Level::Warn, "a"));
+        let counts: Vec<_> = buffer.snapshot(|_| true).iter().map(|e| e.count).collect();
+        assert_eq!(counts, [1, 3, 1, 1]);
+        assert_eq!(buffer.last().unwrap().number, 3);
     }
 }

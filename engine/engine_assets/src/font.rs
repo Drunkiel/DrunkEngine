@@ -6,6 +6,8 @@ use crate::AssetId;
 
 /// Inter, which is used unless a text has another font.
 pub const DEFAULT_FONT: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.otf");
+/// For names and headers in the editor.
+pub const DEFAULT_FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.otf");
 
 /// A TrueType or OpenType font.
 pub struct FontAsset {

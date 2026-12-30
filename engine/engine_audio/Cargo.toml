@@ -1,0 +1,17 @@
+[package]
+name = "engine_audio"
+description = "Plays the sounds of a scene."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bevy_ecs.workspace = true
+cpal.workspace = true
+engine_project.workspace = true
+engine_scene.workspace = true
+log.workspace = true

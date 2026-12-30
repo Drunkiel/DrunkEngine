@@ -1,6 +1,6 @@
 //! Lists of methods that buttons and other controls call, in the Inspector.
 
-use egui::{Align, Button, Frame, Layout, RichText, Ui, vec2};
+use egui::{Align, Frame, Layout, Ui, vec2};
 use engine_editor::{
     SceneEditor,
     engine_scene::{
@@ -11,7 +11,7 @@ use engine_editor::{
         },
     },
     engine_scripting::{MethodParameter, ScriptClass},
-    theme,
+    theme::{self, icons, kind},
 };
 
 use crate::{asset_fields::picker_button, reflect_ui::Mixed, script_ui};
@@ -49,12 +49,12 @@ pub fn show(
     };
     ui.add_space(4.0);
     let frame = Frame::new()
-        .stroke(egui::Stroke::new(1.0, theme::BORDER))
-        .corner_radius(3.0)
-        .inner_margin(6.0);
+        .fill(theme::ROW_ALTERNATE)
+        .corner_radius(theme::CORNER)
+        .inner_margin(8.0);
     let changed = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(title).strong());
+        ui.label(theme::title(title));
         if mixed.contains(field) {
             ui.weak("The selected objects call different methods. Changes replace all of them.");
         }
@@ -98,13 +98,12 @@ fn list(ui: &mut Ui, scene: &SceneEditor, calls: &mut EventCalls, value: ValuePa
     for (index, call) in calls.0.iter_mut().enumerate() {
         ui.push_id(index, |ui| {
             ui.horizontal(|ui| {
-                let width = ui.available_width() - 26.0;
+                let width = ui.available_width() - 34.0;
                 ui.allocate_ui(vec2(width, 0.0), |ui| {
                     ui.vertical(|ui| changed |= call_rows(ui, scene, call, value));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    let button = Button::new("−").min_size(vec2(18.0, 0.0));
-                    if ui.add(button).on_hover_text("Remove").clicked() {
+                    if theme::icon_button(ui, icons::TRASH, "Remove").clicked() {
                         removed = Some(index);
                     }
                 });
@@ -116,11 +115,7 @@ fn list(ui: &mut Ui, scene: &SceneEditor, calls: &mut EventCalls, value: ValuePa
         calls.0.remove(index);
         changed = true;
     }
-    if ui
-        .button("+")
-        .on_hover_text("Call another method")
-        .clicked()
-    {
+    if theme::icon_button(ui, icons::PLUS, "Call another method").clicked() {
         // Usually the methods are on the same object.
         let target = calls.0.last().map(|call| call.target).unwrap_or_default();
         calls.0.push(EventCall {
@@ -156,7 +151,7 @@ fn call_rows(
         format!("Missing {}.{}", short_name(&call.class), call.method)
     };
     ui.add_enabled_ui(call.target.get().is_some(), |ui| {
-        picker_button(ui, &text, |ui, search| {
+        picker_button(ui, (icons::EVENT, kind::UI), &text, |ui, search| {
             if let Some(chosen) = method_list(ui, scene, call, value, search) {
                 *call = chosen;
                 changed = true;
@@ -174,7 +169,7 @@ fn argument_row(ui: &mut Ui, argument: &mut EventArgument) -> bool {
             ui.weak("with the current value");
             false
         }
-        EventArgument::Bool(value) => ui.checkbox(value, "Value").changed(),
+        EventArgument::Bool(value) => theme::checkbox(ui, value, "Value", false).changed(),
         EventArgument::Integer(value) => ui.add(egui::DragValue::new(value).speed(0.1)).changed(),
         EventArgument::Number(value) => ui.add(egui::DragValue::new(value).speed(0.02)).changed(),
         EventArgument::Text(value) => {

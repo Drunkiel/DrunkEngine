@@ -16,6 +16,21 @@ pub const SCRIPT_EXTENSION: &str = "cs";
 /// Extension of files with input actions.
 pub const INPUT_ACTIONS_EXTENSION: &str = "inputactions";
 
+/// Extension of materials.
+pub const MATERIAL_EXTENSION: &str = "mat";
+
+/// Extension of prefabs.
+pub const PREFAB_EXTENSION: &str = "prefab";
+
+/// The extension of animation clips.
+pub const CLIP_EXTENSION: &str = "anim";
+
+/// The extension of animator controllers.
+pub const CONTROLLER_EXTENSION: &str = "controller";
+
+/// The extension of files with the values of a component.
+pub const PRESET_EXTENSION: &str = "preset";
+
 /// Extension of the files with import settings, added to the whole name of the asset.
 const META_EXTENSION: &str = "meta";
 
@@ -132,6 +147,43 @@ pub fn rename(path: &Path, name: &str) -> Result<PathBuf, ProjectError> {
     Ok(new_path)
 }
 
+/// Moves a file or folder into another folder, and returns its new path.
+pub fn move_into(path: &Path, folder: &Path) -> Result<PathBuf, ProjectError> {
+    let Some(name) = path.file_name() else {
+        return Err(ProjectError::InvalidName(path.display().to_string()));
+    };
+    let new_path = folder.join(name);
+    if path.parent() == Some(folder) {
+        return Ok(new_path);
+    }
+    if folder.starts_with(path) {
+        return Err(ProjectError::InvalidName(new_path.display().to_string()));
+    }
+    // Moving would silently replace an existing file.
+    if new_path.exists() {
+        return Err(ProjectError::AlreadyExists(new_path));
+    }
+    fs::rename(path, &new_path).map_err(|source| io_error(path, source))?;
+    let meta = meta_path(path);
+    if meta.exists() {
+        fs::rename(&meta, meta_path(&new_path)).map_err(|source| io_error(&meta, source))?;
+    }
+    Ok(new_path)
+}
+
+/// The paths without those that are inside of another one.
+pub fn without_nested(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let is_nested = |path: &PathBuf| {
+        let mut others = paths.iter();
+        others.any(|other| other != path && path.starts_with(other))
+    };
+    paths
+        .iter()
+        .filter(|path| !is_nested(path))
+        .cloned()
+        .collect()
+}
+
 /// Moves a file or folder to the trash of the system.
 pub fn delete(path: &Path) -> Result<(), ProjectError> {
     let to_trash = |path: &Path| {
@@ -173,6 +225,31 @@ mod tests {
         let second = create_folder(&folder.0).unwrap();
         assert!(first.ends_with("New Folder"));
         assert!(second.ends_with("New Folder 1"));
+    }
+
+    #[test]
+    fn files_and_folders_can_be_moved() {
+        let folder = TestFolder::new();
+        let root = &folder.0;
+        let [a, b] = ["a", "b"].map(|name| root.join(name));
+        for path in [&a, &b] {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("x.mat"), "").unwrap();
+        }
+        fs::write(meta_path(&a.join("x.mat")), "").unwrap();
+        fs::write(b.join("y.mat"), "").unwrap();
+        assert!(move_into(&a, &a).is_err());
+        assert!(matches!(
+            move_into(&a.join("x.mat"), &b),
+            Err(ProjectError::AlreadyExists(_))
+        ));
+        let moved = move_into(&a.join("x.mat"), root).unwrap();
+        assert!(moved.exists() && meta_path(&moved).exists());
+        let moved = move_into(&b, &a).unwrap();
+        assert!(moved.join("y.mat").exists() && !b.exists());
+
+        let paths = [a.clone(), a.join("b"), root.join("ab")];
+        assert_eq!(without_nested(&paths), [a, root.join("ab")]);
     }
 
     #[test]

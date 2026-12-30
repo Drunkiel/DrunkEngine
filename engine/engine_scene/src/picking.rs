@@ -8,7 +8,7 @@ use glam::{Mat4, Vec2, Vec3};
 use crate::{
     ObjectId, Scene,
     assets::{Assets, SortingLayers},
-    components::MeshRenderer,
+    meshes::placed_mesh,
     sprites::{SpriteRenderer, outlines, rect_corners},
     ui::{Canvas, Image, RenderMode, Text, canvas_of, layout_canvas},
 };
@@ -126,16 +126,17 @@ pub fn pick(scene: &Scene, ray: Ray, screen: Vec2) -> Option<ObjectId> {
                 }
             }
         }
-        let Some(renderer) = world.get::<MeshRenderer>(entity) else {
+        let Some(mesh) = placed_mesh(scene, entity, matrix) else {
             return;
         };
         // Most objects are somewhere else, and need no closer look.
-        let (center, radius) = renderer.mesh.bounding_sphere(matrix);
-        if !ray.hits_sphere(center, radius) {
+        let sphere = mesh.sphere();
+        if !ray.hits_sphere(sphere.center, sphere.radius) {
             return;
         }
-        for triangle in renderer.mesh.data().triangles() {
-            let triangle = triangle.map(|corner| matrix.transform_point3(corner));
+        let positions = mesh.positions();
+        for triangle in mesh.mesh.data.triangle_indices() {
+            let triangle = triangle.map(|corner| positions[corner as usize]);
             if let Some(distance) = ray.hit_triangle(triangle)
                 && closest.is_none_or(|(other, _)| distance < other)
                 && let Some(id) = scene.id_of(entity)
@@ -187,8 +188,8 @@ pub fn pick_rect(
         let Some(id) = scene.id_of(entity) else {
             return;
         };
-        if let Some(renderer) = world.get::<MeshRenderer>(entity)
-            && is_touched(&renderer.mesh.bounding_box(matrix))
+        if let Some(mesh) = placed_mesh(scene, entity, matrix)
+            && is_touched(&mesh.bounding_box())
         {
             result.push(id);
         }

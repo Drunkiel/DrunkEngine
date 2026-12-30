@@ -10,7 +10,7 @@
 | `egui_dock` | 0.21.1 | Docking |
 | `egui-ash-renderer` | 0.13 | Draws egui with Vulkan |
 
-For drawing scenes see [0007](0007-drawing-scenes.md).
+For drawing scenes see [0007](0007-drawing-scenes.md) and [0016](0016-models-and-materials.md).
 
 egui 0.36 is not the newest release. It is the newest one that
 `egui-ash-renderer` supported when this was written (December 2026). Before

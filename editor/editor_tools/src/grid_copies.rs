@@ -3,11 +3,11 @@ use engine_editor::{
     EditorContext, EditorWindow,
     engine_scene::{
         ObjectId, Scene,
-        components::MeshRenderer,
         glam::{Vec2, Vec3, vec3},
+        meshes::mesh_of,
         sprites::outlines,
     },
-    theme,
+    theme::{self, icons},
 };
 
 use crate::reflect_ui;
@@ -38,7 +38,7 @@ impl EditorWindow for GridCopies {
         let scene = ctx.scene_mut();
         let roots = scene.selected_roots();
         if roots.is_empty() {
-            ui.label("Select the objects to copy.");
+            theme::empty_state(ui, icons::LAYOUT, "Select the objects to copy.");
             return;
         }
         for (label, count) in ["Count X", "Count Y", "Count Z"]
@@ -80,10 +80,7 @@ fn size(scene: &Scene, objects: &[ObjectId], screen: Vec2) -> Option<Vec3> {
     let corners = objects
         .iter()
         .flat_map(|id| scene.descendants(Some(*id)))
-        .filter_map(|id| {
-            let mesh = scene.component::<MeshRenderer>(id)?.mesh;
-            Some(mesh.bounding_box(scene.world_matrix(id)))
-        })
+        .filter_map(|id| Some(mesh_of(scene, id)?.bounding_box()))
         .flatten();
     let below: Vec<_> = objects
         .iter()

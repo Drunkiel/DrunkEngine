@@ -3,9 +3,8 @@
 use std::path::PathBuf;
 
 use egui::{
-    Align2, Button, Color32, CursorIcon, FontId, Key, Painter, Panel, PointerButton, Pos2, Rect,
-    Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, TextureHandle, Ui, Vec2,
-    pos2, vec2,
+    Align2, Color32, CursorIcon, FontId, Key, Painter, Panel, PointerButton, Pos2, Rect, Response,
+    ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, TextureHandle, Ui, Vec2, pos2, vec2,
 };
 use engine_editor::{
     EditorContext, EditorWindow,
@@ -13,7 +12,7 @@ use engine_editor::{
         Border, SpriteData, SpriteMode, SpriteRect, TextureAsset, TextureSettings,
         slicing::{self, Grid},
     },
-    theme,
+    theme::{self, icons},
 };
 
 use crate::{
@@ -135,19 +134,19 @@ impl EditorWindow for SpriteEditor {
         let Some(texture) = texture else {
             return;
         };
-        ui.menu_button("Slice", |ui| self.slice_menu(ui, &texture));
-        ui.add_space(8.0);
+        theme::icon_form(ui, icons::CROP, "Slice", |ui| self.slice_menu(ui, &texture));
+        theme::tool_separator(ui);
         let is_changed = self.settings != self.saved;
         ui.add_enabled_ui(is_changed, |ui| {
-            if ui.button("Revert").clicked() {
+            if theme::icon_button(ui, icons::RESET, "Revert").clicked() {
                 self.settings = self.saved.clone();
                 self.selected = None;
             }
-            if ui.button("Apply").clicked() {
+            if theme::icon_button(ui, icons::SAVE, "Apply").clicked() {
                 self.apply(ctx);
             }
         });
-        ui.add_space(8.0);
+        theme::tool_separator(ui);
         ui.weak(&texture.name);
     }
 
@@ -155,9 +154,8 @@ impl EditorWindow for SpriteEditor {
         self.follow_selection(ui, ctx);
         let texture = ctx.scene().assets().texture_at(&self.path).cloned();
         let Some(texture) = texture else {
-            ui.centered_and_justified(|ui| {
-                ui.label("Select an image in the Project window.");
-            });
+            let text = "Select an image in the Project window.";
+            theme::empty_state(ui, icons::IMAGE, text);
             return;
         };
         Panel::right("sprite_properties")
@@ -226,7 +224,7 @@ impl SpriteEditor {
     }
 
     fn slice_menu(&mut self, ui: &mut Ui, texture: &TextureAsset) {
-        ui.set_width(280.0);
+        ui.set_width(340.0);
         let options = &mut self.slicing;
         // Not a combo box, because opening one would close this menu.
         ui.horizontal(|ui| {
@@ -269,7 +267,7 @@ impl SpriteEditor {
             }
         });
         ui.add_space(4.0);
-        if ui.add(Button::new("Slice").fill(theme::INPUT)).clicked() {
+        if ui.button("Slice").clicked() {
             self.slice(texture);
             ui.close();
         }

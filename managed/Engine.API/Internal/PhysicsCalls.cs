@@ -5,8 +5,8 @@ using System.Runtime.InteropServices;
 
 namespace Engine.Internal;
 
-/// <summary>The components in the order of `COLLIDERS` in
-/// engine_scene/src/physics.rs.</summary>
+/// <summary>The components in the order of `COLLIDERS` in engine_scene/src/physics.rs,
+/// followed by `COLLIDERS_2D` in engine_scene/src/physics_2d.rs.</summary>
 internal static class ColliderComponents
 {
     private static readonly string[] ids =
@@ -15,6 +15,9 @@ internal static class ColliderComponents
         "engine.sphere_collider",
         "engine.capsule_collider",
         "engine.mesh_collider",
+        "engine.box_collider_2d",
+        "engine.circle_collider_2d",
+        "engine.capsule_collider_2d",
     ];
 
     /// <summary>Null if the object or its collider does not exist any more.</summary>
@@ -94,7 +97,7 @@ internal struct CollisionMessage
     public Vector3 Impulse;
 }
 
-/// <summary>Base of the generated class `Collision`.</summary>
+/// <summary>Base of the generated classes `Collision` and `Collision2D`.</summary>
 public abstract class CollisionData
 {
     private CollisionMessage message;
@@ -136,6 +139,12 @@ internal sealed class CollisionMethod
         "OnTriggerEnter",
         "OnTriggerStay",
         "OnTriggerExit",
+        "OnCollisionEnter2D",
+        "OnCollisionStay2D",
+        "OnCollisionExit2D",
+        "OnTriggerEnter2D",
+        "OnTriggerStay2D",
+        "OnTriggerExit2D",
     ];
 
     private readonly MethodInfo method;
@@ -152,7 +161,10 @@ internal sealed class CollisionMethod
     internal static CollisionMethod? Find(Type type, int kind)
     {
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
-        Type expected = kind < 3 ? typeof(CollisionData) : typeof(NativeComponent);
+        bool is2D = kind >= 6;
+        bool isCollision = kind % 6 < 3;
+        Type expected = isCollision ? typeof(CollisionData) : typeof(NativeComponent);
+        string name = isCollision ? "Collision" : "Collider";
         for (Type? current = type; current != null && current != typeof(MonoBehaviour); current = current.BaseType)
         {
             foreach (MethodInfo method in current.GetMethods(flags))
@@ -166,14 +178,29 @@ internal sealed class CollisionMethod
                 {
                     return new CollisionMethod(method, null);
                 }
-                if (parameters.Length == 1 && expected.IsAssignableFrom(parameters[0].ParameterType))
+                if (parameters.Length == 1 && expected.IsAssignableFrom(parameters[0].ParameterType)
+                    && !IsA(parameters[0].ParameterType, is2D ? name : name + "2D"))
                 {
                     return new CollisionMethod(method, parameters[0].ParameterType);
                 }
-                Debug.LogError($"`{type.Name}.{method.Name}` needs a parameter of the type {(kind < 3 ? "Collision" : "Collider")}.");
+                Debug.LogError($"`{type.Name}.{method.Name}` needs a parameter of the type {name}{(is2D ? "2D" : "")}.");
             }
         }
         return null;
+    }
+
+    /// <summary>Whether a class or one of its bases is the generated class with this
+    /// name.</summary>
+    private static bool IsA(Type? type, string name)
+    {
+        for (; type != null; type = type.BaseType)
+        {
+            if (type.Namespace == "Engine" && type.Name == name)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     internal Action<CollisionMessage> Bind(MonoBehaviour script)

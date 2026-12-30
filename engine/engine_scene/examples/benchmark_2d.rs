@@ -76,7 +76,7 @@ fn measure(count: usize, scene: &Scene) {
         let start = Instant::now();
         let view = render::game_view(scene, SCREEN);
         best = best.min(start.elapsed());
-        batches = view.map_or(0, |view| view.sprites.batches.len());
+        batches = view.map_or(0, |view| view.contents.sprites.batches.len());
     }
     println!("  {count:>6}: {best:>9.2?} in {batches} batches");
 }

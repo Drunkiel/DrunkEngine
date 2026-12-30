@@ -20,6 +20,12 @@
 | [architecture/0012-assets-and-sprites.md](architecture/0012-assets-and-sprites.md) | Decision: importing images and fonts, sprites, sorting |
 | [architecture/0013-user-interfaces.md](architecture/0013-user-interfaces.md) | Decision: canvases, layout, text and reactions to the player |
 | [architecture/0014-input.md](architecture/0014-input.md) | Decision: devices, input actions, gamepads |
+| [architecture/0015-physics-2d.md](architecture/0015-physics-2d.md) | Decision: 2D physics |
+| [architecture/0016-models-and-materials.md](architecture/0016-models-and-materials.md) | Decision: importing models, bones, materials, lights, shadows, sky |
+| [architecture/0017-prefabs.md](architecture/0017-prefabs.md) | Decision: prefabs, variants, what is different in instances |
+| [architecture/0018-animations.md](architecture/0018-animations.md) | Decision: clips, controllers, playing and editing animations |
+| [architecture/0019-presets.md](architecture/0019-presets.md) | Decision: presets and the defaults of a project |
+| [architecture/0020-audio.md](architecture/0020-audio.md) | Decision: sounds |
 | [../test_projects/README.md](../test_projects/README.md) | Projects for testing features by hand |
 
 The public API is documented in the source. Build it with

@@ -2,6 +2,7 @@
 
 use engine_scene::{
     GameObject, ObjectId, StructureChanges,
+    assets::Assets,
     bevy_ecs::{
         change_detection::{DetectChanges, Ref, Tick},
         component::Component,
@@ -20,7 +21,7 @@ use engine_scene::{
 };
 use rapier3d::{
     dynamics::{LockedAxes, MassProperties, RigidBodyBuilder, RigidBodyHandle, RigidBodyType},
-    geometry::{ActiveCollisionTypes, ColliderBuilder, ColliderHandle},
+    geometry::{ActiveCollisionTypes, ColliderBuilder, ColliderHandle, SharedShape},
     math::Pose,
     pipeline::ActiveEvents,
 };
@@ -32,16 +33,17 @@ use crate::{
     physics::{ObjectState, Physics},
 };
 
+/// Declares `Queries` for these components.
 macro_rules! queries {
     ($($field:ident: $component:ty),* $(,)?) => {
         /// Finds changed components.
         pub struct Queries {
-            transform: QueryState<(Entity, Ref<'static, Transform>)>,
-            $($field: QueryState<(Entity, Ref<'static, $component>)>,)*
+            transform: $crate::sync::ComponentQuery<engine_scene::components::Transform>,
+            $($field: $crate::sync::ComponentQuery<$component>,)*
         }
 
         impl Queries {
-            pub fn new(world: &mut World) -> Self {
+            pub fn new(world: &mut engine_scene::bevy_ecs::world::World) -> Self {
                 Self {
                     transform: world.query(),
                     $($field: world.query(),)*
@@ -49,7 +51,11 @@ macro_rules! queries {
             }
 
             /// Entities with a changed physics component.
-            fn components(&mut self, world: &World, since: &Since) -> Vec<Entity> {
+            fn components(
+                &mut self,
+                world: &engine_scene::bevy_ecs::world::World,
+                since: &$crate::sync::Since,
+            ) -> Vec<engine_scene::bevy_ecs::entity::Entity> {
                 let mut result = Vec::new();
                 $(since.collect(&mut self.$field, world, &mut result);)*
                 result
@@ -57,6 +63,9 @@ macro_rules! queries {
         }
     };
 }
+pub(crate) use queries;
+
+pub(crate) type ComponentQuery<T> = QueryState<(Entity, Ref<'static, T>)>;
 
 queries! {
     rigidbody: Rigidbody,
@@ -70,15 +79,15 @@ queries! {
 }
 
 /// The time since the last synchronization.
-struct Since {
-    last: Tick,
-    now: Tick,
+pub(crate) struct Since {
+    pub last: Tick,
+    pub now: Tick,
 }
 
 impl Since {
-    fn collect<T: Component>(
+    pub fn collect<T: Component>(
         &self,
-        query: &mut QueryState<(Entity, Ref<'static, T>)>,
+        query: &mut ComponentQuery<T>,
         world: &World,
         result: &mut Vec<Entity>,
     ) {
@@ -145,7 +154,7 @@ impl Physics {
     /// Costs nothing if there are none.
     pub(crate) fn sync_structure(&mut self, world: &mut World) {
         let changes = match world.get_resource_mut::<StructureChanges>() {
-            Some(mut changes) if !changes.is_empty() => changes.take(),
+            Some(mut changes) if !changes.is_empty(self.structure) => changes.take(self.structure),
             _ => return,
         };
         self.sync_count += 1;
@@ -239,6 +248,7 @@ impl Physics {
                 .then(|| Collider::read(world, entity, kind, scale))
                 .flatten();
             let user_data = u128::from(entity.to_bits()) | (kind as u128) << 64;
+            let data = data.map(|data| (self.shape(world, &data, owner), data));
             self.read_collider(&mut state, kind, data, object.layer, pose, owner, user_data);
         }
         self.read_joints(world, entity, &mut state);
@@ -369,12 +379,24 @@ impl Physics {
         self.links_changed = true;
     }
 
+    fn shape(
+        &mut self,
+        world: &World,
+        collider: &Collider,
+        owner: Option<Owner>,
+    ) -> (SharedShape, Pose) {
+        let body = owner.and_then(|owner| self.world.bodies.get(owner.handle));
+        let is_moving = body.is_some_and(|body| body.is_dynamic());
+        self.shapes
+            .shape(collider, is_moving, world.resource::<Assets>())
+    }
+
     #[allow(clippy::too_many_arguments, reason = "only called above")]
     fn read_collider(
         &mut self,
         state: &mut ObjectState,
         kind: usize,
-        data: Option<Collider>,
+        data: Option<((SharedShape, Pose), Collider)>,
         layer: u8,
         pose: Pose,
         owner: Option<Owner>,
@@ -393,13 +415,12 @@ impl Physics {
             (None, _) => None,
         };
         state.colliders[kind] = None;
-        let Some(data) = data else {
+        let Some(((shape, offset), data)) = data else {
             return;
         };
         if let Some(parent) = parent {
             self.changed_mass.push(parent);
         }
-        let (shape, offset) = self.shapes.shape(&data);
         let world_pose = pose * offset;
         let position = owner.map_or(world_pose, |owner| owner.pose.inv_mul(&world_pose));
         let groups = self.config.groups(layer);
@@ -547,7 +568,7 @@ impl Physics {
             let Some(data) = Collider::read(world, entity, kind, scale) else {
                 continue;
             };
-            let world_pose = pose * self.shapes.shape(&data).1;
+            let world_pose = pose * self.shape(world, &data, owner).1;
             let position = owner.map_or(world_pose, |owner| owner.pose.inv_mul(&world_pose));
             let Some(collider) = self.world.colliders.get(handle) else {
                 continue;

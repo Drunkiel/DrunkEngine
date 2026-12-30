@@ -44,7 +44,10 @@ public sealed class Font : IEquatable<Font>
 public static class Resources
 {
     /// <summary>
-    /// A <see cref="Sprite"/> or <see cref="Font"/>, or null if it does not exist. For an
+    /// A <see cref="Sprite"/>, <see cref="Texture"/>, <see cref="Font"/>,
+    /// <see cref="Material"/>, <see cref="Mesh"/>, <see cref="Model"/>, <see cref="Prefab"/> or
+    /// <see cref="RuntimeAnimatorController"/>, or null if it does not exist. `Trees/Oak` is the first mesh in the model `Trees/Oak`, and
+    /// `Trees/Oak/Leaves` the one with the name `Leaves`. For an
     /// image with several sprites, `Enemies/Slime` is the first of them, and
     /// `Enemies/Slime/Jump` the one with the name `Jump`.
     /// </summary>
@@ -55,9 +58,35 @@ public static class Resources
             ulong font = Native.FindFont(path);
             return font == 0 ? null : (T)(object)new Font(font);
         }
+        if (LoadPart(typeof(T), path) is { } asset)
+        {
+            return asset as T;
+        }
+        if (IsPart(typeof(T)))
+        {
+            return null;
+        }
         T[] found = Find<T>(path, false);
         return found.Length > 0 ? found[0] : null;
     }
+
+    private static bool IsPart(Type type) =>
+        type == typeof(Material) || type == typeof(Model) || type == typeof(Texture) || type == typeof(Mesh)
+        || type == typeof(Prefab) || type == typeof(RuntimeAnimatorController)
+        || type == typeof(AudioClip);
+
+    private static object? LoadPart(Type type, string path) => type switch
+    {
+        _ when type == typeof(Material) => Native.FindAsset(AssetKind.Material, path) is { } id ? new Material(id) : null,
+        _ when type == typeof(Model) => Native.FindAsset(AssetKind.Model, path) is { } id ? new Model(id.Asset) : null,
+        _ when type == typeof(Prefab) => Native.FindAsset(AssetKind.Prefab, path) is { } id ? new Prefab(id.Asset) : null,
+        _ when type == typeof(RuntimeAnimatorController) => Native.FindAsset(AssetKind.Controller, path) is { } id
+            ? new RuntimeAnimatorController(id.Asset) : null,
+        _ when type == typeof(AudioClip) => Native.FindAsset(AssetKind.AudioClip, path) is { } id ? new AudioClip(id.Asset) : null,
+        _ when type == typeof(Texture) => Native.FindAsset(AssetKind.Texture, path) is { } id ? new Texture(id) : null,
+        _ when type == typeof(Mesh) => Native.FindAsset(AssetKind.Mesh, path) is { } id ? new Mesh(id) : null,
+        _ => null,
+    };
 
     /// <summary>All sprites of an image, or of all images in a folder.</summary>
     public static T[] LoadAll<T>(string path) where T : class => Find<T>(path, true);

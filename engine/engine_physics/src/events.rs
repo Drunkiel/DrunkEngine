@@ -1,7 +1,8 @@
 //! Tells which objects touch.
 
 use std::{
-    ops::{BitOr, BitOrAssign},
+    collections::BTreeMap,
+    ops::{BitOr, BitOrAssign, Range},
     sync::{Mutex, PoisonError},
 };
 
@@ -28,6 +29,25 @@ impl Messages {
 
     pub fn contains(self, kind: MessageKind) -> bool {
         self.0 & (1 << kind as u32) != 0
+    }
+
+    /// Without the messages of 2D physics, which 3D physics does not have to collect.
+    pub(crate) fn only_3d(listeners: BTreeMap<String, Self>) -> BTreeMap<String, Self> {
+        Self::only(listeners, 0..MessageKind::CollisionEnter2D as u32)
+    }
+
+    pub(crate) fn only_2d(listeners: BTreeMap<String, Self>) -> BTreeMap<String, Self> {
+        let first = MessageKind::CollisionEnter2D as u32;
+        Self::only(listeners, first..MessageKind::TriggerExit2D as u32 + 1)
+    }
+
+    fn only(mut listeners: BTreeMap<String, Self>, kinds: Range<u32>) -> BTreeMap<String, Self> {
+        let mask = kinds.fold(0, |mask, kind| mask | 1 << kind);
+        listeners.retain(|_, messages| {
+            messages.0 &= mask;
+            *messages != Self::NONE
+        });
+        listeners
     }
 }
 
@@ -60,6 +80,12 @@ pub enum MessageKind {
     TriggerEnter,
     TriggerStay,
     TriggerExit,
+    CollisionEnter2D,
+    CollisionStay2D,
+    CollisionExit2D,
+    TriggerEnter2D,
+    TriggerStay2D,
+    TriggerExit2D,
 }
 
 /// Something that the scripts of one object want to know. Can be passed to other
@@ -73,7 +99,8 @@ pub struct CollisionMessage {
     /// The object with the Rigidbody that the other collider belongs to, or 0.
     pub other_body: u64,
     pub kind: MessageKind,
-    /// The position of the component in [`COLLIDERS`](engine_scene::physics::COLLIDERS).
+    /// The position of the component in [`COLLIDERS`](engine_scene::physics::COLLIDERS)
+    /// followed by [`COLLIDERS_2D`](engine_scene::physics_2d::COLLIDERS_2D).
     pub other_collider: u32,
     /// Zero for triggers and when a collision ends. So are the vectors below.
     pub point: Vec3,

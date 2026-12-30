@@ -4,13 +4,17 @@ use std::path::Path;
 
 use egui::{ComboBox, Label, RichText, Sense, Ui, vec2};
 use engine_editor::{
-    EditorContext,
-    engine_assets::{Border, Filter, SpriteMode, TextureAsset, TextureSettings},
-    theme,
+    EditorContext, SceneEditor,
+    engine_assets::{
+        Border, Filter, IMPORT_TEXTURE, PresetData, SpriteMode, TextureAsset, TextureSettings,
+    },
+    theme::{self, icons, kind},
 };
 
 use crate::{
-    SPRITE_EDITOR_ID, reflect_ui,
+    SPRITE_EDITOR_ID,
+    preset_ui::{self, Choice},
+    reflect_ui,
     thumbnails::{paint_checkerboard, paint_texture},
 };
 
@@ -26,11 +30,13 @@ pub struct TextureInspector {
 impl TextureInspector {
     pub fn show(&mut self, ui: &mut Ui, ctx: &mut EditorContext<'_>, path: &Path) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        ui.label(RichText::new(name).strong());
+        theme::item_header(ui, icons::IMAGE, kind::TWO_D, &name);
+        theme::property(ui, "Import Settings", |ui| {
+            self.presets(ui, ctx.scene_mut())
+        });
         let Some(texture) = ctx.scene().assets().texture_at(path).cloned() else {
             return;
         };
-        ui.separator();
         if self.version != texture.version {
             self.version = texture.version;
             self.settings = texture.settings.clone();
@@ -38,6 +44,49 @@ impl TextureInspector {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| self.contents(ui, ctx, path, &texture));
+    }
+
+    fn apply(&self, ctx: &mut EditorContext<'_>, path: &Path) {
+        for selected in ctx.scene().selected_assets().to_vec() {
+            let mut settings = self.settings.clone();
+            if selected != path {
+                let Some(texture) = ctx.scene().assets().texture_at(&selected) else {
+                    continue;
+                };
+                // Images have different sizes, so each keeps its own sprites.
+                settings.sprites.clone_from(&texture.settings.sprites);
+            }
+            if let Err(error) = ctx.scene_mut().set_texture_settings(&selected, settings) {
+                log::error!("{error}");
+            }
+        }
+    }
+
+    /// Presets do not contain the sprites, which are different in every image.
+    fn presets(&mut self, ui: &mut Ui, scene: &mut SceneEditor) {
+        let Some(choice) = preset_ui::menu(ui, scene, IMPORT_TEXTURE) else {
+            return;
+        };
+        if let Choice::Use(preset) = &choice {
+            match serde_json::from_value::<TextureSettings>(preset.values.clone()) {
+                Ok(settings) => {
+                    let sprites = std::mem::take(&mut self.settings.sprites);
+                    self.settings = TextureSettings {
+                        sprites,
+                        ..settings
+                    };
+                }
+                Err(error) => log::error!("could not use the preset: {error}"),
+            }
+            return;
+        }
+        let settings = TextureSettings {
+            sprites: Vec::new(),
+            ..self.settings.clone()
+        };
+        let values = serde_json::to_value(settings).unwrap_or_default();
+        let target = IMPORT_TEXTURE.to_owned();
+        preset_ui::save(scene, choice, Some(PresetData { target, values }));
     }
 
     fn contents(
@@ -69,20 +118,24 @@ impl TextureInspector {
         });
         ui.add_space(6.0);
         let is_changed = self.settings != texture.settings;
-        ui.add_enabled_ui(is_changed, |ui| {
+        let count = ctx.scene().selected_assets().len();
+        if count > 1 {
+            ui.weak(format!(
+                "These are the settings of the last image. Apply changes all {count}, except for \
+                 their sprites."
+            ));
+        }
+        ui.add_enabled_ui(is_changed || count > 1, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Apply").clicked() {
-                    let settings = self.settings.clone();
-                    if let Err(error) = ctx.scene_mut().set_texture_settings(path, settings) {
-                        log::error!("{error}");
-                    }
+                    self.apply(ctx, path);
                 }
                 if ui.button("Revert").clicked() {
                     self.settings = texture.settings.clone();
                 }
             });
         });
-        ui.separator();
+        ui.add_space(theme::SPACE);
         let side = ui.available_width().min(320.0);
         let [width, height] = texture.size.map(|side| side as f32);
         let size = vec2(side, side * (height / width).clamp(0.2, 1.0));

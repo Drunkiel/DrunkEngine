@@ -6,10 +6,14 @@ use glam::{Vec2, vec2, vec3};
 
 use crate::{
     ObjectId, ObjectReference, Scene,
-    components::{Camera, Color, DirectionalLight, MeshRenderer, Transform},
+    audio::AudioSource,
+    components::{
+        Camera, Color, DirectionalLight, MeshRenderer, PointLight, Sky, SpotLight, Transform,
+    },
     input::{EVENT_SYSTEM, EventSystem},
     mesh::PrimitiveMesh,
     physics::{BoxCollider, CapsuleCollider, MeshCollider, SphereCollider},
+    physics_2d::{COLLIDERS_2D, RIGIDBODY_2D},
     sprites::SpriteRenderer,
     ui::{
         Button, Canvas, CanvasScaler, Image, ImageType, RectTransform, Slider, Text, TextAnchor,
@@ -23,7 +27,15 @@ pub enum ObjectTemplate {
     Mesh(PrimitiveMesh),
     Camera,
     DirectionalLight,
+    PointLight,
+    SpotLight,
+    Sky,
+    AudioSource,
     Sprite(BuiltinSprite),
+    /// A square that others collide with.
+    StaticSprite,
+    /// A square that 2D physics moves.
+    DynamicSprite,
     Ui(UiTemplate),
 }
 
@@ -65,7 +77,13 @@ impl ObjectTemplate {
             Self::Mesh(PrimitiveMesh::Quad) => "Quad",
             Self::Camera => "Camera",
             Self::DirectionalLight => "Directional Light",
+            Self::PointLight => "Point Light",
+            Self::AudioSource => "Audio Source",
+            Self::SpotLight => "Spot Light",
+            Self::Sky => "Sky",
             Self::Sprite(sprite) => sprite.name(),
+            Self::StaticSprite => "Static Sprite",
+            Self::DynamicSprite => "Dynamic Sprite",
             Self::Ui(UiTemplate::Canvas) => "Canvas",
             Self::Ui(UiTemplate::Panel) => "Panel",
             Self::Ui(UiTemplate::Image) => "Image",
@@ -83,12 +101,21 @@ impl ObjectTemplate {
         if let Self::Ui(template) = self {
             return create_ui(template, self.name(), scene, parent);
         }
+        if matches!(self, Self::StaticSprite | Self::DynamicSprite) {
+            let id = Self::Sprite(BuiltinSprite::Square).create(scene, parent);
+            scene.set_name(id, self.name());
+            scene.add_component(id, COLLIDERS_2D[0]);
+            if self == Self::DynamicSprite {
+                scene.add_component(id, RIGIDBODY_2D);
+            }
+            return id;
+        }
         let id = scene.create(self.name(), parent);
         if let Some(entity) = scene.entity(id)
             && let Ok(mut entity) = scene.world_mut().get_entity_mut(entity)
         {
             match self {
-                Self::Empty | Self::Ui(_) => {}
+                Self::Empty | Self::StaticSprite | Self::DynamicSprite | Self::Ui(_) => {}
                 Self::Sprite(sprite) => {
                     entity.insert(SpriteRenderer {
                         sprite: sprite.into(),
@@ -97,7 +124,7 @@ impl ObjectTemplate {
                 }
                 Self::Mesh(mesh) => {
                     entity.insert(MeshRenderer {
-                        mesh,
+                        mesh: mesh.into(),
                         ..Default::default()
                     });
                     match mesh {
@@ -106,7 +133,7 @@ impl ObjectTemplate {
                         PrimitiveMesh::Capsule => entity.insert(CapsuleCollider::default()),
                         PrimitiveMesh::Cylinder | PrimitiveMesh::Plane | PrimitiveMesh::Quad => {
                             entity.insert(MeshCollider {
-                                mesh,
+                                mesh: mesh.into(),
                                 ..Default::default()
                             })
                         }
@@ -114,6 +141,27 @@ impl ObjectTemplate {
                 }
                 Self::Camera => {
                     entity.insert(Camera::default());
+                }
+                Self::PointLight => {
+                    entity.insert((
+                        PointLight::default(),
+                        Transform::from_position(vec3(0.0, 2.0, 0.0)),
+                    ));
+                }
+                Self::SpotLight => {
+                    entity.insert((
+                        SpotLight::default(),
+                        Transform {
+                            rotation: vec3(90.0, 0.0, 0.0),
+                            ..Transform::from_position(vec3(0.0, 4.0, 0.0))
+                        },
+                    ));
+                }
+                Self::AudioSource => {
+                    entity.insert(AudioSource::default());
+                }
+                Self::Sky => {
+                    entity.insert(Sky::default());
                 }
                 Self::DirectionalLight => {
                     entity.insert((
@@ -300,6 +348,7 @@ pub fn default_scene(scene: &mut Scene) {
         transform.position = vec3(0.0, 1.0, -10.0);
     });
     ObjectTemplate::DirectionalLight.create(scene, None);
+    ObjectTemplate::Sky.create(scene, None);
 }
 
 #[cfg(test)]
@@ -355,7 +404,10 @@ mod tests {
         assert_eq!(calls[0].target.get(), Some(second));
         scene.remove(second);
 
-        let sprites = game_view(&scene, vec2(800.0, 600.0)).unwrap().sprites;
+        let sprites = game_view(&scene, vec2(800.0, 600.0))
+            .unwrap()
+            .contents
+            .sprites;
         // The empty bars of the sliders have no area, but count as well.
         assert_eq!(sprites.objects, 2 + 3 + 2 * 3);
     }

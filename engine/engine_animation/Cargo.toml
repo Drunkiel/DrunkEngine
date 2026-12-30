@@ -1,0 +1,16 @@
+[package]
+name = "engine_animation"
+description = "Plays animation clips and animator controllers on the objects of a scene."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bevy_ecs.workspace = true
+engine_scene.workspace = true
+log.workspace = true
+serde_json.workspace = true

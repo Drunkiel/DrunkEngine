@@ -3,7 +3,10 @@ use std::{
     fs,
     hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::SystemTime,
 };
 
@@ -11,11 +14,19 @@ use engine_project::{ProjectError, assets, read_json, write_json};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AssetId, FIRST_PROJECT_ID, SpriteView, TextureAsset, TextureSettings, builtin, font::FontAsset,
+    AssetId, AudioClipAsset, FIRST_PROJECT_ID, MaterialAsset, MaterialData, ModelAsset,
+    ModelSettings, PresetAsset, PresetData, SpriteView, TextureAsset, TextureReference,
+    TextureSettings,
+    animation::{AnimationClip, ClipAsset, ClipReference, ControllerAsset, ControllerData},
+    builtin,
+    font::FontAsset,
+    mesh::{BUILTIN_MESHES, MeshAsset, PrimitiveMesh},
+    model::{ImageSource, MODEL_EXTENSIONS},
+    preset::{IMPORT_MODEL, IMPORT_TEXTURE},
 };
 
 pub fn is_image(path: &Path) -> bool {
-    has_extension(path, &["png", "jpg", "jpeg"])
+    has_extension(path, &["png", "jpg", "jpeg", "tga", "bmp", "hdr"])
 }
 
 pub fn is_font(path: &Path) -> bool {
@@ -26,9 +37,48 @@ pub fn is_input_actions(path: &Path) -> bool {
     has_extension(path, &[assets::INPUT_ACTIONS_EXTENSION])
 }
 
+pub fn is_model(path: &Path) -> bool {
+    has_extension(path, &MODEL_EXTENSIONS)
+}
+
+pub fn is_material(path: &Path) -> bool {
+    has_extension(path, &[assets::MATERIAL_EXTENSION])
+}
+
+pub fn is_prefab(path: &Path) -> bool {
+    has_extension(path, &[assets::PREFAB_EXTENSION])
+}
+
+/// Whether the file is an animation clip. Models can also contain clips.
+pub fn is_clip(path: &Path) -> bool {
+    has_extension(path, &[assets::CLIP_EXTENSION])
+}
+
+/// Whether the file is a sound.
+pub fn is_audio(path: &Path) -> bool {
+    has_extension(path, &["wav", "ogg", "mp3", "flac"])
+}
+
+pub fn is_controller(path: &Path) -> bool {
+    has_extension(path, &[assets::CONTROLLER_EXTENSION])
+}
+
+pub fn is_preset(path: &Path) -> bool {
+    has_extension(path, &[assets::PRESET_EXTENSION])
+}
+
 /// Whether the library imports a file.
 fn is_asset(path: &Path) -> bool {
-    is_image(path) || is_font(path) || is_input_actions(path)
+    is_image(path)
+        || is_font(path)
+        || is_input_actions(path)
+        || is_model(path)
+        || is_material(path)
+        || is_prefab(path)
+        || is_clip(path)
+        || is_controller(path)
+        || is_audio(path)
+        || is_preset(path)
 }
 
 /// A file with input actions. `engine_input` knows what is in it.
@@ -41,6 +91,18 @@ pub struct InputActionsAsset {
     pub text: String,
 }
 
+/// A file with objects that scenes can contain many times. `engine_scene` knows what is in it.
+#[derive(Clone, Debug)]
+pub struct PrefabAsset {
+    pub id: AssetId,
+    /// That of the file, without its extension.
+    pub name: String,
+    pub path: PathBuf,
+    /// Different whenever the contents may be.
+    pub version: u64,
+    pub text: String,
+}
+
 fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
         .is_some_and(|found| extensions.iter().any(|e| found.eq_ignore_ascii_case(e)))
@@ -50,8 +112,45 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Meta {
     id: AssetId,
+    #[serde(flatten)]
+    settings: ImportSettings,
+}
+
+/// Those for the kind of the file. The others are empty.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ImportSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
-    texture: Option<TextureSettings>,
+    pub texture: Option<TextureSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelSettings>,
+}
+
+impl ImportSettings {
+    /// Those for new files, from presets for import settings.
+    pub fn from_presets<'a>(presets: impl IntoIterator<Item = &'a PresetData>) -> Self {
+        fn read<T: for<'de> Deserialize<'de>>(preset: &PresetData) -> Option<T> {
+            serde_json::from_value(preset.values.clone())
+                .inspect_err(|error| log::error!("could not use a preset: {error}"))
+                .ok()
+        }
+        let mut settings = Self::default();
+        for preset in presets {
+            match preset.target.as_str() {
+                IMPORT_TEXTURE => settings.texture = read(preset),
+                IMPORT_MODEL => settings.model = read(preset),
+                _ => {}
+            }
+        }
+        settings
+    }
+
+    /// Only those for a file.
+    fn for_file(&self, path: &Path) -> Self {
+        Self {
+            texture: self.texture.clone().filter(|_| is_image(path)),
+            model: self.model.clone().filter(|_| is_model(path)),
+        }
+    }
 }
 
 /// When a file and its `.meta` were changed.
@@ -78,6 +177,16 @@ pub struct AssetLibrary {
     textures: HashMap<AssetId, Arc<TextureAsset>>,
     fonts: HashMap<AssetId, Arc<FontAsset>>,
     input_actions: HashMap<AssetId, Arc<InputActionsAsset>>,
+    models: HashMap<AssetId, Arc<ModelAsset>>,
+    materials: HashMap<AssetId, Arc<MaterialAsset>>,
+    prefabs: HashMap<AssetId, Arc<PrefabAsset>>,
+    clips: HashMap<AssetId, Arc<ClipAsset>>,
+    controllers: HashMap<AssetId, Arc<ControllerAsset>>,
+    sounds: HashMap<AssetId, Arc<AudioClipAsset>>,
+    presets: HashMap<AssetId, Arc<PresetAsset>>,
+    /// For files that were not in the project before.
+    new_file_settings: ImportSettings,
+    default_material: Arc<MaterialAsset>,
     files: BTreeMap<PathBuf, FileState>,
 }
 
@@ -90,6 +199,15 @@ impl Default for AssetLibrary {
             textures: textures.into(),
             fonts: font.into_iter().collect(),
             input_actions: HashMap::new(),
+            models: HashMap::new(),
+            materials: HashMap::new(),
+            prefabs: HashMap::new(),
+            clips: HashMap::new(),
+            controllers: HashMap::new(),
+            sounds: HashMap::new(),
+            presets: HashMap::new(),
+            new_file_settings: ImportSettings::default(),
+            default_material: MaterialAsset::builtin(),
             files: BTreeMap::new(),
         }
     }
@@ -106,6 +224,11 @@ impl AssetLibrary {
             library.apply(changes);
         }
         library
+    }
+
+    /// The `Assets` folder. `None` without a project.
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
     }
 
     pub fn texture(&self, id: AssetId) -> Option<&Arc<TextureAsset>> {
@@ -161,6 +284,195 @@ impl AssetLibrary {
         assets
     }
 
+    pub fn model(&self, id: AssetId) -> Option<&Arc<ModelAsset>> {
+        self.models.get(&id)
+    }
+
+    pub fn model_at(&self, path: &Path) -> Option<&Arc<ModelAsset>> {
+        self.model(self.files.get(path)?.id)
+    }
+
+    /// All models, sorted by path.
+    pub fn models(&self) -> Vec<&Arc<ModelAsset>> {
+        let mut models: Vec<_> = self.models.values().collect();
+        models.sort_by_key(|model| &model.path);
+        models
+    }
+
+    /// A mesh of the engine or in a model. This can read the file of the model.
+    pub fn mesh(&self, asset: AssetId, mesh: u32) -> Option<&Arc<MeshAsset>> {
+        if asset == BUILTIN_MESHES {
+            return PrimitiveMesh::from_id(mesh).map(PrimitiveMesh::asset);
+        }
+        self.model(asset)?.mesh(mesh)
+    }
+
+    /// The material of objects that have none.
+    pub fn default_material(&self) -> &Arc<MaterialAsset> {
+        &self.default_material
+    }
+
+    /// A material in a file of its own, or the one with the id `material` in a model. The
+    /// settings of the model can put another one in its place.
+    pub fn material(&self, asset: AssetId, material: u32) -> Option<&Arc<MaterialAsset>> {
+        if let Some(found) = self.materials.get(&asset) {
+            return Some(found);
+        }
+        let model = self.model(asset)?;
+        let own = model.material(material)?;
+        let replaced = model.settings.materials.get(&own.name);
+        replaced.and_then(|id| self.materials.get(id)).or(Some(own))
+    }
+
+    pub fn material_at(&self, path: &Path) -> Option<&Arc<MaterialAsset>> {
+        self.materials.get(&self.files.get(path)?.id)
+    }
+
+    /// All materials in files of their own with their ids, sorted by path.
+    pub fn materials(&self) -> Vec<(AssetId, &Arc<MaterialAsset>)> {
+        let mut materials: Vec<_> = self.materials.iter().map(|(id, m)| (*id, m)).collect();
+        materials.sort_by_key(|(_, material)| &material.path);
+        materials
+    }
+
+    /// The image that a material uses.
+    pub fn material_texture(&self, reference: TextureReference) -> Option<&Arc<TextureAsset>> {
+        if let Some(texture) = self.texture(reference.asset) {
+            return Some(texture);
+        }
+        let model = self.model(reference.asset)?;
+        match &model.data().ok()?.image(reference.image)?.source {
+            ImageSource::Embedded(texture) => Some(texture),
+            ImageSource::File(path) => self.texture_at(path),
+            ImageSource::Missing(_) => None,
+        }
+    }
+
+    pub fn prefab(&self, id: AssetId) -> Option<&Arc<PrefabAsset>> {
+        self.prefabs.get(&id)
+    }
+
+    pub fn prefab_at(&self, path: &Path) -> Option<&Arc<PrefabAsset>> {
+        self.prefab(self.files.get(path)?.id)
+    }
+
+    /// All prefabs, sorted by path.
+    pub fn prefabs(&self) -> Vec<&Arc<PrefabAsset>> {
+        let mut prefabs: Vec<_> = self.prefabs.values().collect();
+        prefabs.sort_by_key(|prefab| &prefab.path);
+        prefabs
+    }
+
+    /// A clip in a file of its own, or in a model. This can read the file of the model.
+    pub fn clip(&self, reference: ClipReference) -> Option<&Arc<ClipAsset>> {
+        match self.clips.get(&reference.asset) {
+            Some(clip) => Some(clip),
+            None => self.model(reference.asset)?.clip(reference.clip),
+        }
+    }
+
+    pub fn clip_at(&self, path: &Path) -> Option<&Arc<ClipAsset>> {
+        self.clips.get(&self.files.get(path)?.id)
+    }
+
+    /// All clips, first those in files of their own, sorted by path. Models are only read
+    /// if `read_models` is true.
+    pub fn all_clips(&self, read_models: bool) -> Vec<(ClipReference, &Arc<ClipAsset>)> {
+        let own = self.clips.iter().map(|(asset, clip)| {
+            let reference = ClipReference {
+                asset: *asset,
+                clip: 0,
+            };
+            (reference, clip)
+        });
+        let mut clips: Vec<_> = own.collect();
+        clips.sort_by_key(|(_, clip)| &clip.path);
+        for model in self.models() {
+            let data = if read_models {
+                model.data().ok()
+            } else {
+                model.loaded()
+            };
+            clips.extend(data.into_iter().flat_map(|data| &data.clips).map(|clip| {
+                let reference = ClipReference {
+                    asset: model.id,
+                    clip: clip.id,
+                };
+                (reference, &clip.asset)
+            }));
+        }
+        clips
+    }
+
+    pub fn controller(&self, id: AssetId) -> Option<&Arc<ControllerAsset>> {
+        self.controllers.get(&id)
+    }
+
+    pub fn controller_at(&self, path: &Path) -> Option<&Arc<ControllerAsset>> {
+        self.controller(self.files.get(path)?.id)
+    }
+
+    /// All animator controllers, sorted by path.
+    pub fn controllers(&self) -> Vec<&Arc<ControllerAsset>> {
+        let mut controllers: Vec<_> = self.controllers.values().collect();
+        controllers.sort_by_key(|controller| &controller.path);
+        controllers
+    }
+
+    /// A sound.
+    pub fn audio(&self, id: AssetId) -> Option<&Arc<AudioClipAsset>> {
+        self.sounds.get(&id)
+    }
+
+    pub fn audio_at(&self, path: &Path) -> Option<&Arc<AudioClipAsset>> {
+        self.audio(self.files.get(path)?.id)
+    }
+
+    /// All sounds, sorted by path.
+    pub fn sounds(&self) -> Vec<&Arc<AudioClipAsset>> {
+        let mut sounds: Vec<_> = self.sounds.values().collect();
+        sounds.sort_by_key(|sound| &sound.path);
+        sounds
+    }
+
+    pub fn preset(&self, id: AssetId) -> Option<&Arc<PresetAsset>> {
+        self.presets.get(&id)
+    }
+
+    pub fn preset_at(&self, path: &Path) -> Option<&Arc<PresetAsset>> {
+        self.preset(self.files.get(path)?.id)
+    }
+
+    /// All presets, sorted by path.
+    pub fn presets(&self) -> Vec<&Arc<PresetAsset>> {
+        let mut presets: Vec<_> = self.presets.values().collect();
+        presets.sort_by_key(|preset| &preset.path);
+        presets
+    }
+
+    /// Sets how files are imported that are new in the project.
+    pub fn set_new_file_settings(&mut self, settings: ImportSettings) {
+        self.new_file_settings = settings;
+    }
+
+    pub fn new_file_settings(&self) -> &ImportSettings {
+        &self.new_file_settings
+    }
+
+    /// The id of the file at a path.
+    pub fn id_at(&self, path: &Path) -> Option<AssetId> {
+        self.files.get(path).map(|file| file.id)
+    }
+
+    /// The model or material at a path below `Assets` without extension.
+    pub fn find(&self, path: &str, kind: fn(&Path) -> bool) -> Option<AssetId> {
+        let path = self.root.as_ref()?.join(path.trim_matches('/'));
+        let mut files = self.files.iter();
+        files
+            .find(|(file, _)| kind(file) && file.with_extension("") == path)
+            .map(|(_, state)| state.id)
+    }
+
     /// The sprites at a path below `Assets` without extension, for example those in the
     /// image `Enemies/Slime`, or the one with the name `Jump` for `Enemies/Slime/Jump`.
     /// With `in_folders`, also everything in the folder at this path. Sorted by path.
@@ -191,11 +503,7 @@ impl AssetLibrary {
 
     /// The font at a path below `Assets` without extension.
     pub fn find_font(&self, path: &str) -> Option<AssetId> {
-        let path = self.root.as_ref()?.join(path.trim_matches('/'));
-        let mut files = self.files.iter();
-        files
-            .find(|(file, _)| is_font(file) && file.with_extension("") == path)
-            .map(|(_, state)| state.id)
+        self.find(path, is_font)
     }
 
     /// Changes how an image is imported, and saves that.
@@ -204,23 +512,106 @@ impl AssetLibrary {
         path: &Path,
         settings: TextureSettings,
     ) -> Result<(), ProjectError> {
-        let Some(id) = self.files.get(path).map(|file| file.id) else {
+        let settings = ImportSettings {
+            texture: Some(settings),
+            ..Default::default()
+        };
+        self.set_settings(path, settings)
+    }
+
+    /// Changes how a model is imported, and saves that.
+    pub fn set_model_settings(
+        &mut self,
+        path: &Path,
+        settings: ModelSettings,
+    ) -> Result<(), ProjectError> {
+        let settings = ImportSettings {
+            model: Some(settings),
+            ..Default::default()
+        };
+        self.set_settings(path, settings)
+    }
+
+    fn set_settings(&mut self, path: &Path, settings: ImportSettings) -> Result<(), ProjectError> {
+        let Some(id) = self.id_at(path) else {
             return Ok(());
         };
+        let meta = Meta { id, settings };
+        write_json(&assets::meta_path(path), &meta)?;
+        self.import(path, id, meta.settings);
+        self.remember(path, id);
+        Ok(())
+    }
+
+    /// Changes a material without saving it, for example while a value is dragged.
+    pub fn set_material(&mut self, path: &Path, data: MaterialData) {
+        if let Some(id) = self.id_at(path) {
+            self.insert_material(id, path, data);
+        }
+    }
+
+    /// Writes a material to its file.
+    pub fn save_material(&mut self, path: &Path) -> Result<(), ProjectError> {
+        if let Some(material) = self.material_at(path) {
+            write_json(path, &material.data)?;
+        }
+        if let Some(id) = self.id_at(path) {
+            self.remember(path, id);
+        }
+        Ok(())
+    }
+
+    /// Makes a file with a material and returns its id.
+    pub fn create_material(
+        &mut self,
+        path: &Path,
+        data: MaterialData,
+    ) -> Result<AssetId, ProjectError> {
+        write_json(path, &data)?;
         let meta = Meta {
-            id,
-            texture: Some(settings.clone()),
+            id: new_id(path),
+            settings: ImportSettings::default(),
         };
         write_json(&assets::meta_path(path), &meta)?;
-        self.import(path, id, Some(settings));
-        self.files.insert(
-            path.to_owned(),
-            FileState {
-                id,
-                times: file_times(path),
-            },
-        );
-        Ok(())
+        self.insert_material(meta.id, path, data);
+        self.remember(path, meta.id);
+        Ok(meta.id)
+    }
+
+    /// Writes a prefab, clip, controller or preset and returns its id. The file may exist.
+    pub fn write_asset(
+        &mut self,
+        path: &Path,
+        contents: &impl Serialize,
+    ) -> Result<AssetId, ProjectError> {
+        write_json(path, contents)?;
+        let id = match self.id_at(path) {
+            Some(id) => id,
+            None => {
+                let meta = Meta {
+                    id: new_id(path),
+                    settings: ImportSettings::default(),
+                };
+                write_json(&assets::meta_path(path), &meta)?;
+                meta.id
+            }
+        };
+        self.import(path, id, ImportSettings::default());
+        self.remember(path, id);
+        Ok(id)
+    }
+
+    fn insert_material(&mut self, id: AssetId, path: &Path, data: MaterialData) {
+        let name = path.file_stem().unwrap_or_default();
+        let name = name.to_string_lossy().into_owned();
+        let material = MaterialAsset::new(name, Some(path.to_owned()), data);
+        self.materials.insert(id, Arc::new(material));
+    }
+
+    /// Notes that the library knows the file as it is now.
+    fn remember(&mut self, path: &Path, id: AssetId) {
+        let times = file_times(path);
+        self.files.insert(path.to_owned(), FileState { id, times });
     }
 
     /// Looks for files that were added, removed or changed. `None` if there are none.
@@ -241,6 +632,7 @@ impl AssetLibrary {
     pub fn apply(&mut self, changes: AssetChanges) {
         let mut old = std::mem::take(&mut self.files);
         let mut used: HashSet<AssetId> = HashSet::new();
+        let mut has_new_images = false;
         for (path, times) in changes.files {
             let known = old.remove(&path);
             if let Some(known) = known.as_ref().filter(|known| known.times == times)
@@ -274,9 +666,9 @@ impl AssetLibrary {
                 // Another file has the same id if both were copied.
                 meta.id < FIRST_PROJECT_ID || used.contains(&meta.id)
             });
-            let mut meta = meta.unwrap_or(Meta {
+            let mut meta = meta.unwrap_or_else(|| Meta {
                 id: 0,
-                texture: None,
+                settings: self.new_file_settings.for_file(&path),
             });
             if is_new {
                 meta.id = new_id(&path);
@@ -285,23 +677,97 @@ impl AssetLibrary {
                 }
             }
             used.insert(meta.id);
-            self.import(&path, meta.id, meta.texture);
-            let times = file_times(&path);
-            self.files.insert(path, FileState { id: meta.id, times });
+            has_new_images |= is_image(&path);
+            self.import(&path, meta.id, meta.settings);
+            self.remember(&path, meta.id);
         }
         let keep = |id: &AssetId| *id < FIRST_PROJECT_ID || used.contains(id);
         self.textures.retain(|id, _| keep(id));
         self.fonts.retain(|id, _| keep(id));
         self.input_actions.retain(|id, _| keep(id));
+        self.models.retain(|id, _| keep(id));
+        self.materials.retain(|id, _| keep(id));
+        self.prefabs.retain(|id, _| keep(id));
+        self.clips.retain(|id, _| keep(id));
+        self.controllers.retain(|id, _| keep(id));
+        self.sounds.retain(|id, _| keep(id));
+        self.presets.retain(|id, _| keep(id));
+        if has_new_images {
+            // Models look for their images only when they are read.
+            for model in self
+                .models
+                .values_mut()
+                .filter(|model| model.lacks_images())
+            {
+                let (path, settings) = (model.path.clone(), model.settings.clone());
+                *model = Arc::new(ModelAsset::new(model.id, path, settings));
+            }
+        }
     }
 
-    fn import(&mut self, path: &Path, id: AssetId, settings: Option<TextureSettings>) {
+    fn import(&mut self, path: &Path, id: AssetId, settings: ImportSettings) {
         let result = if is_image(path) {
-            TextureAsset::from_file(id, path.to_owned(), settings.unwrap_or_default()).map(
+            TextureAsset::from_file(id, path.to_owned(), settings.texture.unwrap_or_default()).map(
                 |texture| {
                     self.textures.insert(id, Arc::new(texture));
                 },
             )
+        } else if is_model(path) {
+            let settings = settings.model.unwrap_or_default();
+            let model = ModelAsset::new(id, path.to_owned(), settings);
+            self.models.insert(id, Arc::new(model));
+            Ok(())
+        } else if is_material(path) {
+            read_json::<MaterialData>(path)
+                .map_err(|error| error.to_string())
+                .map(|data| self.insert_material(id, path, data.unwrap_or_default()))
+        } else if is_prefab(path) {
+            static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            fs::read_to_string(path)
+                .map_err(|error| error.to_string())
+                .map(|text| {
+                    let prefab = PrefabAsset {
+                        id,
+                        name: name.into_owned(),
+                        path: path.to_owned(),
+                        version: NEXT_VERSION.fetch_add(1, Ordering::Relaxed),
+                        text,
+                    };
+                    self.prefabs.insert(id, Arc::new(prefab));
+                })
+        } else if is_clip(path) {
+            read_json::<AnimationClip>(path)
+                .map_err(|error| error.to_string())
+                .map(|clip| {
+                    let (name, clip) = (file_stem(path), clip.unwrap_or_default());
+                    let clip = ClipAsset::new(name, Some(path.to_owned()), clip);
+                    self.clips.insert(id, Arc::new(clip));
+                })
+        } else if is_controller(path) {
+            read_json::<ControllerData>(path)
+                .map_err(|error| error.to_string())
+                .map(|data| {
+                    let (name, data) = (file_stem(path), data.unwrap_or_default());
+                    let controller = ControllerAsset::new(id, name, path.to_owned(), data);
+                    self.controllers.insert(id, Arc::new(controller));
+                })
+        } else if is_audio(path) {
+            let sound = AudioClipAsset::new(id, file_stem(path), path.to_owned());
+            self.sounds.insert(id, Arc::new(sound));
+            Ok(())
+        } else if is_preset(path) {
+            read_json::<PresetData>(path)
+                .map_err(|error| error.to_string())
+                .map(|data| {
+                    let preset = PresetAsset {
+                        id,
+                        name: file_stem(path),
+                        path: path.to_owned(),
+                        data: data.unwrap_or_default(),
+                    };
+                    self.presets.insert(id, Arc::new(preset));
+                })
         } else if is_input_actions(path) {
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
             fs::read_to_string(path)
@@ -329,8 +795,18 @@ impl AssetLibrary {
             self.textures.remove(&id);
             self.fonts.remove(&id);
             self.input_actions.remove(&id);
+            self.materials.remove(&id);
+            self.prefabs.remove(&id);
+            self.clips.remove(&id);
+            self.controllers.remove(&id);
+            self.presets.remove(&id);
         }
     }
+}
+
+fn file_stem(path: &Path) -> String {
+    let name = path.file_stem().unwrap_or_default();
+    name.to_string_lossy().into_owned()
 }
 
 fn file_times(path: &Path) -> FileTimes {
@@ -366,7 +842,7 @@ fn new_id(path: &Path) -> AssetId {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::AtomicU32;
 
     use image::{Rgba, RgbaImage};
 

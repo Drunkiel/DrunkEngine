@@ -2,14 +2,16 @@
 
 use std::{collections::HashSet, ops::RangeInclusive};
 
-use egui::{
-    Align2, Checkbox, ComboBox, DragValue, FontId, Sense, TextEdit, Ui, emath::Numeric, vec2,
-};
+use egui::{Align2, ComboBox, DragValue, FontId, Sense, TextEdit, Ui, emath::Numeric, vec2};
 use engine_editor::{
     engine_assets::AssetLibrary,
     engine_scene::{
         ObjectReference,
-        assets::{FontReference, InputActionsReference, SpriteReference},
+        assets::{
+            ControllerReference, FontReference, ImageReference, InputActionsReference,
+            MaterialReference, MeshReference, SpriteReference,
+        },
+        audio::{AudioClipReference, MixerGroupName},
         bevy_reflect::{
             NamedField, PartialReflect, ReflectMut, ReflectRef, TypeInfo,
             enums::{DynamicEnum, DynamicVariant, VariantInfo},
@@ -146,6 +148,7 @@ fn copy_part(
 pub struct Sources<'a> {
     pub assets: &'a AssetLibrary,
     pub sorting_layers: &'a [String],
+    pub mixer_groups: &'a [String],
 }
 
 /// Adds a row for every field of a struct, except for references to objects and methods that
@@ -183,6 +186,9 @@ pub fn fields(
         if let Some(value) = value.field_at_mut(index)
             && value.try_downcast_ref::<ObjectReference>().is_none()
             && value.try_downcast_ref::<EventCalls>().is_none()
+            // Shown by `model_ui`, which knows what they belong to.
+            && value.try_downcast_ref::<Vec<MaterialReference>>().is_none()
+            && value.try_downcast_ref::<Vec<ObjectReference>>().is_none()
         {
             ui.push_id(index, |ui| {
                 let axes = if let Some(vector) = value.try_downcast_mut::<Vec3>() {
@@ -249,8 +255,7 @@ fn axes_row(
 }
 
 pub fn checkbox(ui: &mut Ui, checked: &mut bool, text: &str, mixed: bool) -> bool {
-    ui.add(Checkbox::new(checked, text).indeterminate(mixed))
-        .changed()
+    theme::checkbox(ui, checked, text, mixed).changed()
 }
 
 /// Three numbers for the axes of a vector.
@@ -268,7 +273,7 @@ pub fn vector_row<const N: usize>(
     mixed: [bool; N],
 ) -> [bool; N] {
     let names = std::array::from_fn(|axis| ["X", "Y", "Z", "W"].get(axis).copied().unwrap_or(""));
-    numbers_row(ui, label, names, 10.0, values, speed, mixed)
+    numbers_row(ui, label, names, 14.0, values, speed, mixed)
 }
 
 /// Several numbers in one row, each with a short name. Returns which of them the user has
@@ -284,22 +289,35 @@ pub fn numbers_row<const N: usize>(
 ) -> [bool; N] {
     let mut changed = [false; N];
     theme::property(ui, label, |ui| {
-        const SPACING: f32 = 2.0;
+        const SPACING: f32 = 4.0;
         let count = N as f32;
-        let width = (ui.available_width() + SPACING) / count - name_width - SPACING * 2.0;
-        ui.spacing_mut().item_spacing.x = SPACING;
+        let width = (ui.available_width() - SPACING * (count - 1.0)) / count;
+        let width = width.max(name_width + 24.0);
         for (axis, value) in values.iter_mut().enumerate() {
-            let size = vec2(name_width, ui.spacing().interact_size.y);
-            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            // The name and the number look like one field.
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let height = ui.spacing().interact_size.y;
+            let (rect, _) = ui.allocate_exact_size(vec2(name_width, height), Sense::hover());
+            let field = rect.with_max_x(rect.left() + width);
+            ui.painter().rect_filled(field, theme::CORNER, theme::INPUT);
+            let color = match names[axis] {
+                "X" => theme::AXIS_X,
+                "Y" => theme::AXIS_Y,
+                "Z" => theme::AXIS_Z,
+                _ => theme::TEXT_WEAK,
+            };
             ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 names[axis],
-                FontId::proportional(12.0),
-                theme::TEXT,
+                FontId::proportional(11.0),
+                color,
             );
             let field = DragValue::new(value).speed(speed);
-            changed[axis] = number(ui, field, width.max(24.0), mixed[axis]);
+            changed[axis] = number(ui, field, width - name_width, mixed[axis]);
+            if axis + 1 < N {
+                ui.add_space(SPACING);
+            }
         }
     });
     changed
@@ -337,6 +355,26 @@ fn row(
             asset_fields::input_actions_field(ui, sources.assets, current, mixed)
         });
     }
+    if let Some(mesh) = value.try_downcast_mut::<MeshReference>() {
+        return asset_row(ui, label, mesh, |ui, current| {
+            asset_fields::mesh_field(ui, sources.assets, current, mixed)
+        });
+    }
+    if let Some(clip) = value.try_downcast_mut::<AudioClipReference>() {
+        return asset_row(ui, label, clip, |ui, current| {
+            asset_fields::audio_field(ui, sources.assets, current, mixed)
+        });
+    }
+    if let Some(controller) = value.try_downcast_mut::<ControllerReference>() {
+        return asset_row(ui, label, controller, |ui, current| {
+            asset_fields::controller_field(ui, sources.assets, current, mixed)
+        });
+    }
+    if let Some(image) = value.try_downcast_mut::<ImageReference>() {
+        return asset_row(ui, label, image, |ui, current| {
+            asset_fields::image_field(ui, sources.assets, current, mixed)
+        });
+    }
     if let Some(vector3) = value.try_downcast_mut::<Vec3>() {
         return vector(ui, label, vector3.as_mut(), 0.05);
     }
@@ -349,7 +387,10 @@ fn row(
     }
     if let Some(text) = value.try_downcast_mut::<String>() {
         if field.is_some_and(|f| f.get_attribute::<SortingLayerName>().is_some()) {
-            return sorting_layer_row(ui, label, text, sources.sorting_layers, mixed);
+            return name_row(ui, label, text, sources.sorting_layers, mixed);
+        }
+        if field.is_some_and(|f| f.get_attribute::<MixerGroupName>().is_some()) {
+            return name_row(ui, label, text, sources.mixer_groups, mixed);
         }
         if field.is_some_and(|f| f.get_attribute::<Multiline>().is_some()) {
             return multiline_row(ui, label, text, mixed);
@@ -402,14 +443,8 @@ fn asset_row<T: Copy>(
     chosen.is_some()
 }
 
-fn sorting_layer_row(
-    ui: &mut Ui,
-    label: &str,
-    name: &mut String,
-    layers: &[String],
-    mixed: bool,
-) -> bool {
-    let is_known = layers.contains(name);
+fn name_row(ui: &mut Ui, label: &str, name: &mut String, names: &[String], mixed: bool) -> bool {
+    let is_known = names.contains(name);
     let shown = if is_known || mixed {
         name.clone()
     } else {
@@ -421,7 +456,7 @@ fn sorting_layer_row(
             .selected_text(if mixed { theme::MIXED } else { &shown })
             .width(ui.available_width())
             .show_ui(ui, |ui| {
-                for layer in layers {
+                for layer in names {
                     let is_current = layer == name && !mixed;
                     if ui.selectable_label(is_current, layer).clicked() {
                         chosen = Some(layer.clone());
@@ -573,7 +608,7 @@ pub fn layer_mask_row(
                 }
                 for (layer, name) in &named {
                     let mut is_selected = *mask & (1 << layer) != 0;
-                    if ui.checkbox(&mut is_selected, *name).changed() {
+                    if theme::checkbox(ui, &mut is_selected, name, false).changed() {
                         *mask ^= 1 << layer;
                         changed = true;
                     }

@@ -15,6 +15,8 @@
 - Components of unknown type, or with values that do not fit, are kept as they are
   and written back. A missing plugin therefore does not destroy data.
 
+Objects can come from prefabs, see [0017](0017-prefabs.md).
+
 ## Undo
 
 Undo stores copies of the whole scene, taken when the user has finished a change.

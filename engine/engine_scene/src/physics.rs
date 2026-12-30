@@ -6,7 +6,7 @@ use bevy_ecs::{component::Component, entity::Entity, world::World};
 use bevy_reflect::{Reflect, std_traits::ReflectDefault};
 use glam::Vec3;
 
-use crate::{ObjectReference, RequiredComponent, mesh::PrimitiveMesh};
+use crate::{ObjectReference, RequiredComponent, assets::MeshReference};
 
 pub const RIGIDBODY: &str = "engine.rigidbody";
 
@@ -130,9 +130,12 @@ colliders! {
         height: f32 = 2.0,
         direction: CapsuleDirection = CapsuleDirection::Y,
     }
-    /// Has the shape of a mesh.
+    /// Has the shape of a mesh. In an object with a Rigidbody that is not kinematic,
+    /// meshes of models are always convex.
     MeshCollider {
-        mesh: PrimitiveMesh = PrimitiveMesh::Cube,
+        mesh: MeshReference = MeshReference::default(),
+        /// Uses the smallest shape without dents around the mesh. This is faster.
+        convex: bool = false,
     }
 }
 
@@ -189,7 +192,8 @@ pub enum ColliderShape {
         radius: f32,
     },
     Mesh {
-        mesh: PrimitiveMesh,
+        mesh: MeshReference,
+        convex: bool,
         scale: Vec3,
     },
 }
@@ -247,8 +251,16 @@ impl Collider {
             }
             3 => {
                 let component = world.get::<MeshCollider>(entity)?;
-                let mesh = component.mesh;
-                collider!(component, Vec3::ZERO, ColliderShape::Mesh { mesh, scale })
+                let (mesh, convex) = (component.mesh, component.convex);
+                collider!(
+                    component,
+                    Vec3::ZERO,
+                    ColliderShape::Mesh {
+                        mesh,
+                        convex,
+                        scale
+                    }
+                )
             }
             _ => None,
         }

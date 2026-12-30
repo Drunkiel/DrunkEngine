@@ -9,13 +9,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use engine_animation::{AnimationOutput, ScriptDefaults};
 use engine_input::{ActionAsset, InputSystem};
 use engine_physics::{CollisionMessage, Messages};
 use engine_project::sections::InputAxis;
 use engine_scene::{
     ComponentRegistry, ObjectId, Scene, engine_assets::AssetLibrary, ui::events::UiMessage,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
     ScriptClass,
@@ -310,6 +311,40 @@ impl Scripting {
 
     pub fn update(&mut self, scene: &mut Scene) {
         self.run(scene, Runtime::update);
+    }
+
+    /// Changes the fields of scripts that were animated, and calls the methods for events of
+    /// clips.
+    pub fn send_animations(&mut self, scene: &mut Scene, output: &AnimationOutput) {
+        for value in &output.values {
+            let (class, field) = (&value.class, &value.field);
+            self.set_value(scene, value.object, class, field, Some(value.value.clone()));
+        }
+        if output.events.is_empty() {
+            return;
+        }
+        let events = output.events.iter().map(|message| {
+            json!({
+                "object": message.object,
+                "function": message.event.function,
+                "time": message.event.time,
+                "number": message.event.number,
+                "integer": message.event.integer,
+                "text": message.event.text,
+            })
+        });
+        let events = Value::Array(events.collect()).to_string();
+        self.run(scene, |runtime| runtime.send_animation_events(&events));
+    }
+
+    /// The values that the fields of all scripts have in the code.
+    pub fn defaults(&self) -> ScriptDefaults {
+        let classes = self.classes.iter().map(|class| {
+            let fields = class.fields.iter();
+            let fields = fields.map(|field| (field.name.clone(), field.default.clone()));
+            (class.name.clone(), fields.collect())
+        });
+        ScriptDefaults(classes.collect())
     }
 
     /// Calls LateUpdate and removes destroyed objects.

@@ -21,7 +21,13 @@ Code, comments, documentation and the editor interface are in English.
 
 - Use normal egui widgets; the theme styles them.
 - Put controls for the whole window in `EditorWindow::toolbar`.
-- Take colours from `engine_editor::theme` instead of writing new values.
+- Take colours, distances and row heights from `engine_editor::theme` instead of writing
+  new values.
+- Look in `theme/widgets.rs` before drawing something yourself: `icon_button`,
+  `menu_entry`, `section`, `list_row`, `search_field`, `empty_state` and others.
+- Give every window, settings page and menu entry an icon from `theme::icons`. Use the
+  colour of its kind from `theme::kind`; see ADR 3.
+- An icon without text needs a tooltip.
 - Extensions use egui through `engine_editor::egui`.
 - Use `theme::property` and `theme::number_field` for rows with a value.
 - Store options of a project in a `SettingsSection` with a `SettingsPage`.
@@ -38,6 +44,7 @@ Code, comments, documentation and the editor interface are in English.
   script.
 - Prefix the id of a component with the name of your plugin and never change it;
   scene files contain it.
+- `engine_physics` has separate code for 3D and 2D. Look whether a fix belongs in both.
 - Give number fields that have limits a range: `#[reflect(@0.0..=1.0_f32)]`.
 - React to keys only if `EditorContext::is_focused` is true and no text is edited.
 
@@ -47,7 +54,8 @@ Code, comments, documentation and the editor interface are in English.
   every object, compare all objects with each other, or call C# for every object.
 - Lists that can have thousands of entries draw only the visible ones.
 - Measure before and after with
-  `cargo run -p engine_physics --example benchmark --release`.
+  `cargo run -p engine_physics --example benchmark --release`, and with
+  `benchmark_physics_2d` for 2D.
 
 ## C#
 
@@ -55,7 +63,7 @@ Code, comments, documentation and the editor interface are in English.
   `docs/SCRIPTING.md`.
 - The tables of functions and the structs that both sides use have the same order in
   `Native.cs` and `native.rs`, in `Bootstrap.cs` and `runtime.rs`, in
-  `PhysicsCalls.cs` and `engine_physics`, and for input and user interfaces in `Native.cs`
+  `PhysicsCalls.cs` and `engine_physics`, in `Physics2DCalls.cs` and `native.rs`, and for input and user interfaces in `Native.cs`
   and `engine_input` or `engine_scene/src/ui/events.rs`. Change them together.
 - No exception may leave a method with `[UnmanagedCallersOnly]`.
 - Static fields that hold types or objects of the game have to be cleared in

@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use egui::{
-    Align2, Button, ComboBox, Event, FontId, Key, Panel, PointerButton, Rect, Response, ScrollArea,
-    Sense, Ui, pos2, vec2,
+    Align2, Button, Color32, ComboBox, Event, FontId, Key, Panel, PointerButton, Rect, Response,
+    ScrollArea, Sense, Ui, pos2, vec2,
 };
 use engine_editor::{
     EditorContext, EditorWindow, PlayState,
@@ -15,12 +15,15 @@ use engine_editor::{
         layouts, new_guid,
     },
     engine_project::assets,
-    theme,
+    theme::{
+        self, ROW_HEIGHT,
+        icons::{self, Icon},
+        kind,
+    },
 };
 
 use crate::{asset_fields::picker_button, game_view::key_name, reflect_ui};
 
-const ROW_HEIGHT: f32 = 20.0;
 /// How often gamepads are read while the user chooses a control.
 const LISTEN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 
@@ -84,13 +87,13 @@ impl EditorWindow for InputActionsWindow {
                     }
                 });
         });
-        ui.add_space(8.0);
+        theme::tool_separator(ui);
         ui.add_enabled_ui(is_changed, |ui| {
-            if ui.button("Revert").clicked() {
+            if theme::icon_button(ui, icons::RESET, "Revert").clicked() {
                 self.asset = self.saved.clone();
                 self.selection = Selection::Map;
             }
-            if ui.button("Save").clicked() {
+            if theme::icon_button(ui, icons::SAVE, "Save").clicked() {
                 self.save(ctx);
             }
         });
@@ -102,18 +105,13 @@ impl EditorWindow for InputActionsWindow {
     fn ui(&mut self, ui: &mut Ui, ctx: &mut EditorContext<'_>) {
         self.follow_selection(ctx);
         if self.path.as_os_str().is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    "Create a file in the Project window with +, Create Input Actions, or select \
-                     one there.",
-                );
-            });
+            let text = "Create a file in the Project window with +, Create Input Actions, or \
+                        select one there.";
+            theme::empty_state(ui, icons::INPUT, text);
             return;
         }
         if let Some(error) = &self.error {
-            ui.centered_and_justified(|ui| {
-                ui.colored_label(theme::ERROR, format!("The file has errors: {error}"));
-            });
+            theme::empty_state(ui, icons::INPUT, &format!("The file has errors: {error}"));
             return;
         }
         if self.is_listening {
@@ -211,8 +209,8 @@ impl InputActionsWindow {
 
     fn maps(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.strong("Action Maps");
-            if ui.button("+").on_hover_text("Add an action map").clicked() {
+            ui.label(theme::title("Action Maps"));
+            if theme::icon_button(ui, icons::PLUS, "Add an action map").clicked() {
                 let names = self.asset.maps.iter().map(|map| map.name.as_str());
                 let name = unused_name("New action map", names);
                 self.asset.maps.push(ActionMap::new(&name));
@@ -224,10 +222,11 @@ impl InputActionsWindow {
         for (index, map) in self.asset.maps.iter().enumerate() {
             let is_open = index == self.map;
             let is_selected = is_open && self.selection == Selection::Map;
-            let response = row(ui, 0.0, &map.name, is_selected, 0.0);
+            let icon = (icons::SCENE, theme::TEXT_WEAK);
+            let response = row(ui, 0.0, icon, &map.name, is_selected, 0.0);
             if is_open && !is_selected {
                 let edge = Rect::from_min_size(response.rect.min, vec2(3.0, ROW_HEIGHT));
-                ui.painter().rect_filled(edge, 0.0, theme::HIGHLIGHT);
+                ui.painter().rect_filled(edge, 1.0, theme::ACCENT);
             }
             if response.clicked() || response.secondary_clicked() {
                 self.map = index;
@@ -236,7 +235,7 @@ impl InputActionsWindow {
             }
             response.context_menu(|ui| {
                 theme::style_menu(ui);
-                if theme::menu_item(ui, "Delete", false).clicked() {
+                if theme::menu_entry(ui, icons::TRASH, theme::TEXT, "Delete").clicked() {
                     deleted = Some(index);
                     ui.close();
                 }
@@ -255,15 +254,22 @@ impl InputActionsWindow {
             return;
         };
         ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            ui.strong("Actions");
-            if ui.button("+").on_hover_text("Add an action").clicked() {
+            ui.add_space(theme::SPACE);
+            ui.label(theme::title("Actions"));
+            if theme::icon_button(ui, icons::PLUS, "Add an action").clicked() {
                 changes.push(Change::AddAction);
             }
         });
         let mut selected = None;
         let mut item = |ui: &mut Ui, indent, text: &str, item: Selection, room| {
-            let response = row(ui, indent, text, self.selection == item, room);
+            let icon = match item {
+                Selection::Binding(index) if map.bindings[index].is_composite => {
+                    (icons::LAYOUT, theme::TEXT_WEAK)
+                }
+                Selection::Binding(_) => (icons::INPUT, theme::TEXT_WEAK),
+                _ => (icons::EVENT, kind::INPUT),
+            };
+            let response = row(ui, indent, icon, text, self.selection == item, room);
             if response.clicked() || response.secondary_clicked() {
                 selected = Some(item);
             }
@@ -271,11 +277,13 @@ impl InputActionsWindow {
                 theme::style_menu(ui);
                 let is_part = matches!(item, Selection::Binding(index)
                     if map.bindings[index].is_part_of_composite);
-                if !is_part && theme::menu_item(ui, "Duplicate", false).clicked() {
+                if !is_part
+                    && theme::menu_entry(ui, icons::DUPLICATE, theme::TEXT, "Duplicate").clicked()
+                {
                     changes.push(Change::Duplicate(item));
                     ui.close();
                 }
-                if theme::menu_item(ui, "Delete", false).clicked() {
+                if theme::menu_entry(ui, icons::TRASH, theme::TEXT, "Delete").clicked() {
                     changes.push(Change::Delete(item));
                     ui.close();
                 }
@@ -285,20 +293,18 @@ impl InputActionsWindow {
         let mut added = None;
         for (index, action) in map.actions.iter().enumerate() {
             ui.push_id(index, |ui| {
-                let rect = item(ui, 6.0, &action.name, Selection::Action(index), 24.0);
+                let rect = item(ui, 6.0, &action.name, Selection::Action(index), 30.0);
                 let button = Rect::from_min_size(
-                    pos2(rect.right() - 22.0, rect.top() + 1.0),
-                    vec2(18.0, ROW_HEIGHT - 2.0),
+                    pos2(rect.right() - 28.0, rect.top()),
+                    vec2(26.0, ROW_HEIGHT),
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(button), |ui| {
-                    ui.menu_button("+", |ui| {
+                    theme::icon_menu(ui, icons::PLUS, "Add a binding", |ui| {
                         if let Some(change) = add_menu(ui, index, action) {
                             added = Some(change);
                             ui.close();
                         }
-                    })
-                    .response
-                    .on_hover_text("Add a binding");
+                    });
                 });
                 for (index, binding) in map.bindings.iter().enumerate() {
                     if binding.action == action.name {
@@ -407,7 +413,7 @@ impl InputActionsWindow {
             (self.map, format!("{:?}", self.selection)),
             |ui| match self.selection {
                 Selection::Map => {
-                    ui.strong("Action Map");
+                    ui.label(theme::title("Action Map"));
                     reflect_ui::text_row(ui, "Name", &mut map.name, false);
                 }
                 Selection::Action(index) => action_properties(ui, map, index),
@@ -551,22 +557,28 @@ fn add_menu(ui: &mut Ui, index: usize, action: &Action) -> Option<Change> {
 }
 
 /// A row of a list, with free `room` for a button on the right.
-fn row(ui: &mut Ui, indent: f32, text: &str, is_selected: bool, room: f32) -> Response {
+fn row(
+    ui: &mut Ui,
+    indent: f32,
+    (icon, color): (Icon, Color32),
+    text: &str,
+    is_selected: bool,
+    room: f32,
+) -> Response {
     let size = vec2(ui.available_width(), ROW_HEIGHT);
     let (rect, mut response) = ui.allocate_exact_size(size, Sense::hover());
     let mut clickable = rect;
     clickable.max.x -= room;
     let click = ui.interact(clickable, response.id.with("row"), Sense::click());
-    if is_selected {
-        ui.painter().rect_filled(rect, 0.0, theme::HIGHLIGHT);
-    } else if click.hovered() {
-        ui.painter().rect_filled(rect, 0.0, theme::ROW_ALTERNATE);
-    }
+    theme::row_background(ui, rect, is_selected, click.hovered());
+    let left = rect.left() + theme::SPACE + indent;
+    let center = pos2(left + icons::SIZE / 2.0, rect.center().y);
+    theme::paint_icon(ui.painter(), center, icon, color);
     ui.painter_at(clickable).text(
-        pos2(rect.left() + 6.0 + indent, rect.center().y),
+        pos2(left + icons::SIZE + 6.0, rect.center().y),
         Align2::LEFT_CENTER,
         text,
-        FontId::proportional(12.0),
+        FontId::proportional(theme::TEXT_SIZE),
         if is_selected {
             theme::TEXT_STRONG
         } else {
@@ -610,7 +622,7 @@ fn action_properties(ui: &mut Ui, map: &mut ActionMap, index: usize) {
     let Some(action) = map.actions.get_mut(index) else {
         return;
     };
-    ui.strong("Action");
+    ui.label(theme::title("Action"));
     let old_name = action.name.clone();
     if reflect_ui::text_row(ui, "Name", &mut action.name, false) {
         for binding in &mut map.bindings {
@@ -676,13 +688,13 @@ fn binding_properties(
     let is_vector = is_vector_action && !binding.is_part_of_composite;
     let binding = &mut map.bindings[index];
     if binding.is_composite {
-        ui.strong("Composite");
+        ui.label(theme::title("Composite"));
         reflect_ui::text_row(ui, "Name", &mut binding.name, false);
         if CompositeKind::from_path(&binding.path) == Some(CompositeKind::Vector) {
             vector_mode(ui, &mut binding.path);
         }
     } else {
-        ui.strong("Binding");
+        ui.label(theme::title("Binding"));
         let text = if binding.path.is_empty() {
             "Choose a control".to_owned()
         } else {
@@ -690,7 +702,7 @@ fn binding_properties(
         };
         let mut chosen = None;
         theme::property(ui, "Path", |ui| {
-            picker_button(ui, &text, |ui, search| {
+            picker_button(ui, (icons::INPUT, kind::INPUT), &text, |ui, search| {
                 chosen = control_list(ui, &binding.path, wants_vector, search);
             });
         });
@@ -714,7 +726,7 @@ fn binding_properties(
                 ui.vertical(|ui| {
                     for (name, group) in schemes {
                         let mut is_member = binding.has_group(group);
-                        if ui.checkbox(&mut is_member, name).changed() {
+                        if theme::checkbox(ui, &mut is_member, name, false).changed() {
                             binding.set_group(group, is_member);
                         }
                     }
@@ -766,12 +778,10 @@ fn vector_mode(ui: &mut Ui, path: &mut String) {
 fn templates(ui: &mut Ui, title: &str, text: &mut String, all: &[Template], is_vector: bool) {
     let mut items = Parameterized::parse_list(text);
     let mut changed = false;
-    ui.add_space(8.0);
-    ui.separator();
+    ui.add_space(theme::SPACE * 2.0);
     ui.horizontal(|ui| {
-        ui.strong(title);
-        ui.menu_button("+", |ui| {
-            theme::style_menu(ui);
+        ui.label(theme::title(title));
+        theme::icon_menu(ui, icons::PLUS, "Add", |ui| {
             for template in all {
                 let fits = template
                     .for_vectors

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use engine_scene::{
-    GameObject, ObjectId, StructureChanges,
+    ChangeReader, GameObject, ObjectId, StructureChanges,
     bevy_ecs::{
         change_detection::{Mut, Tick},
         entity::{Entity, hash_map::EntityHashMap},
@@ -71,6 +71,7 @@ pub struct Physics {
     pub(crate) touching: BTreeMap<Pair, bool>,
     pub(crate) messages: Vec<CollisionMessage>,
 
+    pub(crate) structure: ChangeReader,
     pub(crate) queries: Queries,
     pub(crate) last_sync: Tick,
     pub(crate) sync_count: u64,
@@ -90,7 +91,8 @@ impl Physics {
         fixed_delta: f32,
         listeners: BTreeMap<String, Messages>,
     ) {
-        world.insert_resource(StructureChanges::default());
+        Self::stop(world);
+        let structure = StructureChanges::start(world);
         let mut simulation = Box::new(PhysicsWorld::new());
         let fixed_body = simulation.insert_body(RigidBodyBuilder::fixed());
         simulation.gravity = config.gravity;
@@ -108,10 +110,11 @@ impl Physics {
             nested: Vec::new(),
             fixed_body,
             jointed: Vec::new(),
-            listeners,
+            listeners: Messages::only_3d(listeners),
             collector: Collector::default(),
             touching: BTreeMap::new(),
             messages: Vec::new(),
+            structure,
             queries: Queries::new(world),
             last_sync: world.change_tick(),
             sync_count: 0,
@@ -130,8 +133,9 @@ impl Physics {
     }
 
     pub fn stop(world: &mut World) {
-        world.remove_resource::<Self>();
-        world.remove_resource::<StructureChanges>();
+        if let Some(physics) = world.remove_resource::<Self>() {
+            StructureChanges::stop(world, physics.structure);
+        }
     }
 
     /// Settings can change while the game runs.
@@ -211,10 +215,9 @@ impl Physics {
     /// The simulation with all objects that exist now, if the game is running. Much
     /// faster than [`scope`](Self::scope), because the resource stays in the world.
     pub(crate) fn current(world: &mut World) -> Option<Mut<'_, Self>> {
-        if world
-            .get_resource::<StructureChanges>()
-            .is_some_and(|changes| !changes.is_empty())
-        {
+        let reader = world.get_resource::<Self>()?.structure;
+        let changes = world.get_resource::<StructureChanges>();
+        if changes.is_some_and(|changes| !changes.is_empty(reader)) {
             Self::scope(world, |world, physics| physics.sync_structure(world));
         }
         world.get_resource_mut()

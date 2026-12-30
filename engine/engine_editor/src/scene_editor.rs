@@ -1,24 +1,35 @@
 use std::{
     collections::{HashSet, VecDeque},
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
+use engine_animation::Animators;
+use engine_audio::{Audio, AudioOutput, OutputSettings, VoiceId};
 use engine_core::FrameRate;
-use engine_physics::{Physics, PhysicsConfig};
+use engine_physics::{Physics, Physics2D, Physics2DConfig, PhysicsConfig};
 use engine_project::{
     ProjectError,
-    sections::{GraphicsSettings, InputSettings, PhysicsSettings, PlayerSettings, TimeSettings},
+    assets::{MATERIAL_EXTENSION, unused_path, write_text},
+    sections::{
+        AudioSettings, GraphicsSettings, InputSettings, MixerSettings, Physics2DSettings,
+        PhysicsSettings, PlayerSettings, PresetSettings, SpeakerMode, TimeSettings,
+    },
 };
 use engine_scene::{
-    ComponentRegistry, ObjectCopy, ObjectId, Scene, SceneSnapshot, SnapshotCache,
-    assets::{Assets, SortingLayers},
+    ComponentRegistry, ObjectCopy, ObjectId, Scene, SceneFile, SceneSnapshot, SnapshotCache,
+    assets::{Assets, RuntimeMaterials, SortingLayers},
     bevy_ecs::schedule::Schedule,
-    components::Time,
-    engine_assets::{AssetLibrary, TextureSettings},
+    components::{ShadowQuality, Time},
+    engine_assets::{
+        AssetId, AssetLibrary, MaterialData, ModelSettings, TextureSettings,
+        animation::ClipReference,
+    },
     glam::{Mat4, Vec2, Vec3},
     input::EventSystem,
+    models,
     render::game_camera,
     templates::{ObjectTemplate, default_scene},
     ui::{
@@ -31,7 +42,13 @@ use engine_scripting::{
     Application, Frame, ScriptStatus, Scripting, engine_input::KeySet, engine_input::key_number,
     read_input_actions,
 };
+use serde::Serialize;
 use serde_json::Value;
+
+use crate::{
+    AnimationSession,
+    prefab_stage::{PrefabStage, file_name, move_path},
+};
 
 const MAX_UNDO_STEPS: usize = 100;
 
@@ -71,13 +88,17 @@ pub(crate) struct GameSettings {
     pub time: TimeSettings,
     pub input: InputSettings,
     pub physics: PhysicsSettings,
+    pub physics_2d: Physics2DSettings,
     pub graphics: GraphicsSettings,
+    pub audio: AudioSettings,
+    pub mixer: MixerSettings,
     /// The names of the layers, in the order of their numbers.
     pub layers: Vec<String>,
     pub sorting_layers: Vec<String>,
+    pub presets: PresetSettings,
 }
 
-/// How much work physics is in the running game.
+/// How much work physics is in the running game, 3D and 2D together.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PhysicsStats {
     /// The time that the last fixed step took.
@@ -86,33 +107,47 @@ pub struct PhysicsStats {
     pub active_bodies: usize,
 }
 
+/// Something that Undo goes back to.
+pub(crate) enum UndoStep {
+    Scene(SceneSnapshot),
+    /// The contents of a file in the project, such as an animation clip.
+    File {
+        path: PathBuf,
+        contents: String,
+    },
+}
+
 /// The open scene and everything the editor knows about it: the selection, undo
 /// steps, the file and whether the game is running.
 ///
 /// Undo works by comparing the scene with a copy of it whenever the user has
 /// finished an action. Tools only have to change the scene.
 pub struct SceneEditor {
-    scene: Scene,
-    path: Option<PathBuf>,
+    pub(crate) scene: Scene,
+    pub(crate) path: Option<PathBuf>,
     /// The one selected last is at the end. Some may not exist any more.
-    selection: Vec<ObjectId>,
-    /// A file in the project. Never together with objects.
-    selected_asset: Option<PathBuf>,
+    pub(crate) selection: Vec<ObjectId>,
+    /// Files in the project. Never together with objects.
+    pub(crate) selected_assets: Vec<PathBuf>,
+    /// An animation in the selected model. Only valid while this model is selected.
+    selected_clip: Option<ClipReference>,
     /// Copied objects and where they were in the world.
     clipboard: Vec<(ObjectCopy, Mat4)>,
 
-    undo: VecDeque<SceneSnapshot>,
-    redo: Vec<SceneSnapshot>,
+    pub(crate) undo: VecDeque<UndoStep>,
+    pub(crate) redo: Vec<UndoStep>,
     /// The scene as of the last recorded change.
-    recorded: SceneSnapshot,
-    snapshot_cache: SnapshotCache,
-    recorded_revision: u64,
-    saved: SceneSnapshot,
-    dirty: bool,
+    pub(crate) recorded: SceneSnapshot,
+    pub(crate) snapshot_cache: SnapshotCache,
+    pub(crate) recorded_revision: u64,
+    pub(crate) saved: SceneSnapshot,
+    pub(crate) dirty: bool,
 
     schedule: Schedule,
-    state: PlayState,
+    pub(crate) state: PlayState,
     before_play: Option<SceneSnapshot>,
+    /// While a prefab is open for editing.
+    pub(crate) stage: Option<PrefabStage>,
     last_update: Option<Instant>,
     /// When the next frame is due with a frame rate limit.
     next_update: Option<Instant>,
@@ -127,6 +162,11 @@ pub struct SceneEditor {
     /// The size of the picture in the Game window in pixels.
     screen_size: Vec2,
     assets_checked_at: Option<Instant>,
+    /// The clip in the Animation window.
+    pub(crate) animation: Option<AnimationSession>,
+    audio: AudioOutput,
+    /// The sound that the user listens to in the Inspector.
+    sound_preview: Option<(AssetId, VoiceId)>,
 }
 
 impl SceneEditor {
@@ -140,7 +180,8 @@ impl SceneEditor {
             scene,
             path: None,
             selection: Vec::new(),
-            selected_asset: None,
+            selected_assets: Vec::new(),
+            selected_clip: None,
             clipboard: Vec::new(),
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -152,6 +193,7 @@ impl SceneEditor {
             schedule,
             state: PlayState::Stopped,
             before_play: None,
+            stage: None,
             last_update: None,
             next_update: None,
             frame_rate: FrameRate::default(),
@@ -162,6 +204,9 @@ impl SceneEditor {
             play_when_compiled: false,
             screen_size: DEFAULT_SCREEN_SIZE,
             assets_checked_at: None,
+            animation: None,
+            audio: AudioOutput::default(),
+            sound_preview: None,
         };
         editor.reset_to_default(None);
         editor
@@ -183,7 +228,11 @@ impl SceneEditor {
 
     /// The name of the file without its extension.
     pub fn name(&self) -> String {
-        self.path.as_deref().and_then(Path::file_stem).map_or_else(
+        Self::scene_name(self.path.as_deref())
+    }
+
+    pub(crate) fn scene_name(path: Option<&Path>) -> String {
+        path.and_then(Path::file_stem).map_or_else(
             || "Untitled".to_owned(),
             |n| n.to_string_lossy().into_owned(),
         )
@@ -196,15 +245,9 @@ impl SceneEditor {
 
     /// Call after the file of the scene, or a folder it is in, was moved.
     pub fn file_moved(&mut self, from: &Path, to: &Path) {
-        if let Some(path) = &self.path
-            && let Ok(rest) = path.strip_prefix(from)
-        {
-            // Joining an empty path would add a trailing separator.
-            self.path = Some(if rest.as_os_str().is_empty() {
-                to.to_owned()
-            } else {
-                to.join(rest)
-            });
+        let waiting = self.stage.as_mut().map(|stage| &mut stage.waiting.path);
+        for path in [Some(&mut self.path), waiting].into_iter().flatten() {
+            move_path(path, from, to);
         }
     }
 
@@ -243,19 +286,19 @@ impl SceneEditor {
 
     /// Selects only this object, or nothing.
     pub fn select(&mut self, object: Option<ObjectId>) {
-        self.selected_asset = None;
+        self.selected_assets.clear();
         self.selection = object.into_iter().collect();
     }
 
     /// Selects only these objects. The last one becomes the [`selection`](Self::selection).
     pub fn select_all(&mut self, objects: Vec<ObjectId>) {
-        self.selected_asset = None;
+        self.selected_assets.clear();
         self.selection = objects;
     }
 
     /// Adds objects to the selection.
     pub fn select_more(&mut self, objects: impl IntoIterator<Item = ObjectId>) {
-        self.selected_asset = None;
+        self.selected_assets.clear();
         let mut known: HashSet<_> = self.selection.iter().copied().collect();
         let new = objects.into_iter().filter(|id| known.insert(*id));
         self.selection.extend(new);
@@ -263,7 +306,7 @@ impl SceneEditor {
 
     /// Adds an object to the selection, or removes it if it is selected.
     pub fn toggle_selection(&mut self, object: ObjectId) {
-        self.selected_asset = None;
+        self.selected_assets.clear();
         if self.is_selected(object) {
             self.selection.retain(|id| *id != object);
         } else {
@@ -271,28 +314,65 @@ impl SceneEditor {
         }
     }
 
-    /// The file whose import settings the Inspector shows.
+    /// The file whose settings the Inspector shows. `None` if several are selected.
     pub fn selected_asset(&self) -> Option<&Path> {
-        self.selected_asset.as_deref()
+        match self.selected_assets.as_slice() {
+            [path] => Some(path),
+            _ => None,
+        }
+    }
+
+    /// The selected files. The one selected last is at the end.
+    pub fn selected_assets(&self) -> &[PathBuf] {
+        &self.selected_assets
     }
 
     /// Selects a file instead of objects.
     pub fn select_asset(&mut self, path: Option<PathBuf>) {
-        if path.is_some() {
+        self.select_assets(path.into_iter().collect());
+    }
+
+    /// Selects files instead of objects.
+    pub fn select_assets(&mut self, paths: Vec<PathBuf>) {
+        if !paths.is_empty() {
             self.selection.clear();
         }
-        self.selected_asset = path;
+        self.selected_assets = paths;
+        self.selected_clip = None;
+    }
+
+    /// The selected animation of a model. The model is the [`selected_asset`](
+    /// Self::selected_asset) then.
+    pub fn selected_clip(&self) -> Option<ClipReference> {
+        let clip = self.selected_clip?;
+        let model = self.assets().model(clip.asset)?;
+        (self.selected_asset() == Some(&model.path)).then_some(clip)
+    }
+
+    /// Selects an animation of a model instead of objects.
+    pub fn select_clip(&mut self, clip: ClipReference) {
+        let path = self
+            .assets()
+            .model(clip.asset)
+            .map(|model| model.path.clone());
+        self.select_asset(path);
+        self.selected_clip = Some(clip);
     }
 
     /// Creates an object and selects it.
     pub fn create(&mut self, template: ObjectTemplate, parent: Option<ObjectId>) -> ObjectId {
         let id = template.create(&mut self.scene, parent);
+        self.use_default_presets(id);
         self.select(Some(id));
         id
     }
 
     pub fn delete_selection(&mut self) {
         for id in self.selected_roots() {
+            if self.is_stage_object(id) {
+                log::warn!("a prefab always has one object at the top, which cannot be deleted");
+                continue;
+            }
             self.scene.remove(id);
         }
         self.select(None);
@@ -300,6 +380,10 @@ impl SceneEditor {
 
     /// The copy of one object is placed after it, copies of several at the end.
     pub fn duplicate_selection(&mut self) {
+        if self.selected().iter().any(|id| self.is_stage_object(*id)) {
+            log::warn!("a prefab can have only one object at the top");
+            return;
+        }
         let copies = match self.selected_roots().as_slice() {
             [] => return,
             [id] => self.scene.duplicate(*id).into_iter().collect(),
@@ -341,7 +425,14 @@ impl SceneEditor {
     pub fn paste(&mut self) {
         let parent = self.selection().and_then(|id| self.scene.parent(id));
         let mut pasted = Vec::new();
-        for (copy, matrix) in &self.clipboard {
+        for (copy, matrix) in &self.clipboard.clone() {
+            if copy
+                .prefabs()
+                .into_iter()
+                .any(|p| self.would_contain_itself(p))
+            {
+                continue;
+            }
             if let Some(id) = self.scene.paste(copy, parent) {
                 self.scene.set_world_matrix(id, *matrix);
                 pasted.push(id);
@@ -414,40 +505,96 @@ impl SceneEditor {
     pub fn undo(&mut self) {
         self.record_changes();
         if self.can_undo()
-            && let Some(previous) = self.undo.pop_back()
+            && let Some(step) = self.undo.pop_back()
         {
-            self.redo.push(self.recorded.clone());
-            self.restore_changes(previous);
+            let opposite = self.go_to(step);
+            self.redo.extend(opposite);
         }
     }
 
     pub fn redo(&mut self) {
         self.record_changes();
         if self.can_redo()
-            && let Some(next) = self.redo.pop()
+            && let Some(step) = self.redo.pop()
         {
-            self.undo.push_back(self.recorded.clone());
-            self.restore_changes(next);
+            let opposite = self.go_to(step);
+            self.undo.extend(opposite);
         }
+    }
+
+    /// Returns the step that leads back.
+    fn go_to(&mut self, step: UndoStep) -> Option<UndoStep> {
+        match step {
+            UndoStep::Scene(snapshot) => {
+                let snapshot = self.scene.update_snapshot(&snapshot);
+                let current = UndoStep::Scene(self.recorded.clone());
+                self.restore_changes(snapshot);
+                Some(current)
+            }
+            UndoStep::File { path, contents } => {
+                // Without the file there is nothing to go back to.
+                let current = fs::read_to_string(&path).ok()?;
+                if let Err(error) = write_text(&path, &contents) {
+                    log::error!("could not undo the change: {error}");
+                }
+                self.import_changes();
+                Some(UndoStep::File {
+                    path,
+                    contents: current,
+                })
+            }
+        }
+    }
+
+    fn add_undo_step(&mut self, step: UndoStep) {
+        self.undo.push_back(step);
+        if self.undo.len() > MAX_UNDO_STEPS {
+            self.undo.pop_front();
+        }
+        self.redo.clear();
+    }
+
+    /// Writes an animation clip, controller or preset. If the file exists, the change can be
+    /// undone.
+    pub fn write_file(
+        &mut self,
+        path: &Path,
+        contents: &impl Serialize,
+    ) -> Result<AssetId, ProjectError> {
+        let old = fs::read_to_string(path).ok();
+        let mut assets = self.scene.world_mut().resource_mut::<Assets>();
+        let id = assets.write_asset(path, contents)?;
+        if let Some(contents) = old
+            && fs::read_to_string(path).is_ok_and(|new| new != contents)
+        {
+            // Changes of the scene that were made before come first.
+            self.record_scene();
+            let path = path.to_owned();
+            self.add_undo_step(UndoStep::File { path, contents });
+        }
+        Ok(id)
     }
 
     /// Makes the changes since the last call one undo step. Call when the user is
     /// not in the middle of an action such as dragging or typing.
     pub(crate) fn record_changes(&mut self) {
+        self.hide_animation();
+        self.record_scene();
+        self.save_animation();
+    }
+
+    fn record_scene(&mut self) {
         if self.state != PlayState::Stopped || self.scene.revision() == self.recorded_revision {
             return;
         }
+        self.keep_one_root();
         self.recorded_revision = self.scene.revision();
         let snapshot = self.scene.snapshot_changes(&mut self.snapshot_cache);
         if snapshot == self.recorded {
             return;
         }
         let previous = std::mem::replace(&mut self.recorded, snapshot);
-        self.undo.push_back(previous);
-        if self.undo.len() > MAX_UNDO_STEPS {
-            self.undo.pop_front();
-        }
-        self.redo.clear();
+        self.add_undo_step(UndoStep::Scene(previous));
         self.dirty = self.recorded != self.saved;
     }
 
@@ -473,6 +620,7 @@ impl SceneEditor {
     /// Replaces the scene with a new one that has a camera and a light.
     pub(crate) fn reset_to_default(&mut self, path: Option<PathBuf>) {
         self.stop();
+        self.stage = None;
         self.scene.clear();
         default_scene(&mut self.scene);
         self.start_history(path);
@@ -480,9 +628,10 @@ impl SceneEditor {
 
     /// Changes nothing if the file cannot be read.
     pub(crate) fn open(&mut self, path: &Path) -> Result<(), ProjectError> {
-        let snapshot = SceneSnapshot::read(path)?;
+        let file = SceneFile::read(path)?;
         self.stop();
-        self.scene.restore(&snapshot);
+        self.stage = None;
+        self.scene.load(&file);
         self.start_history(Some(path.to_owned()));
         Ok(())
     }
@@ -491,14 +640,18 @@ impl SceneEditor {
     pub(crate) fn save(&mut self, path: &Path) -> Result<(), ProjectError> {
         self.stop();
         self.record_changes();
-        self.recorded.write(path)?;
+        match self.stage.as_ref().map(|stage| stage.root) {
+            Some(root) => self.write_prefab(path, root)?,
+            None => self.scene.to_file().write(path)?,
+        }
         self.path = Some(path.to_owned());
         self.saved = self.recorded.clone();
         self.dirty = false;
         Ok(())
     }
 
-    fn start_history(&mut self, path: Option<PathBuf>) {
+    pub(crate) fn start_history(&mut self, path: Option<PathBuf>) {
+        self.close_animation();
         self.path = path;
         self.select(None);
         self.undo.clear();
@@ -546,13 +699,22 @@ impl SceneEditor {
             scale,
             ..Time::default()
         });
-        Physics::start(
-            self.scene.world_mut(),
-            PhysicsConfig::new(&self.settings.physics),
-            self.settings.time.fixed_timestep.max(MIN_FIXED_DELTA) as f32,
-            self.scripting.listeners(),
-        );
+        let world = self.scene.world_mut();
+        let fixed_delta = self.settings.time.fixed_timestep.max(MIN_FIXED_DELTA) as f32;
+        let listeners = self.scripting.listeners();
+        let config = PhysicsConfig::new(&self.settings.physics);
+        Physics::start(world, config, fixed_delta, listeners.clone());
+        let config = Physics2DConfig::new(&self.settings.physics_2d);
+        Physics2D::start(world, config, fixed_delta, listeners);
         UiState::start(self.scene.world_mut());
+        Animators::start(&mut self.scene, self.scripting.defaults());
+        let volume = self.settings.audio.master_volume as f32;
+        Audio::start(
+            self.scene.world_mut(),
+            self.audio.mixer.clone(),
+            volume,
+            self.settings.mixer.clone(),
+        );
         let actions = read_input_actions(self.assets());
         self.scripting.input.start(actions);
         self.scripting.set_application(&Application {
@@ -579,11 +741,21 @@ impl SceneEditor {
         self.play_when_compiled = false;
         self.scripting.stop(&mut self.scene);
         Physics::stop(self.scene.world_mut());
+        Physics2D::stop(self.scene.world_mut());
         UiState::stop(self.scene.world_mut());
+        Animators::stop(self.scene.world_mut());
+        Audio::stop(self.scene.world_mut());
+        self.scene
+            .world_mut()
+            .resource_mut::<RuntimeMaterials>()
+            .clear();
         self.physics_stats = PhysicsStats::default();
         self.state = PlayState::Stopped;
         if let Some(snapshot) = self.before_play.take() {
+            let snapshot = self.scene.update_snapshot(&snapshot);
             self.restore(snapshot);
+            // Files may have changed while the game was paused.
+            self.update_prefabs();
         }
     }
 
@@ -627,7 +799,8 @@ impl SceneEditor {
     }
 
     /// Reads the input of the player, lets user interfaces react to it, then runs the
-    /// fixed steps of scripts and physics that are due, then Update of scripts, then systems, then LateUpdate of scripts. `unscaled_delta` is in
+    /// fixed steps of scripts and physics that are due, then Update of scripts, then systems,
+    /// then animations, then LateUpdate of scripts. `unscaled_delta` is in
     /// seconds.
     fn run_frame(&mut self, unscaled_delta: f64) {
         let mut time = self
@@ -660,10 +833,15 @@ impl SceneEditor {
         self.run_fixed_steps(fixed_steps as u32, fixed_delta as f32);
         let fraction = (self.fixed_rest / fixed_delta) as f32;
         Physics::show(self.scene.world_mut(), fraction);
+        Physics2D::show(self.scene.world_mut(), fraction);
 
         self.scripting.update(&mut self.scene);
         self.schedule.run(self.scene.world_mut());
+        let world = self.scene.world_mut();
+        let output = Animators::update(world, delta as f32, unscaled_delta as f32);
+        self.scripting.send_animations(&mut self.scene, &output);
         self.scripting.late_update(&mut self.scene);
+        Audio::update(&mut self.scene);
         let shown = if self.selection.len() <= MAX_SHOWN_SCRIPTS {
             self.selected()
         } else {
@@ -672,6 +850,59 @@ impl SceneEditor {
         for id in shown {
             self.scripting.save_values(&mut self.scene, id);
         }
+    }
+
+    /// Keeps the speakers supplied. Returns whether the user listens to a sound in the
+    /// Inspector, which shows where it is.
+    pub(crate) fn update_audio(&mut self) -> bool {
+        let settings = &self.settings.audio;
+        if let Some(mut audio) = self.scene.world_mut().get_resource_mut::<Audio>() {
+            audio.set_volume(settings.master_volume as f32);
+            audio.set_groups(&self.settings.mixer);
+        }
+        if self.state == PlayState::Paused {
+            self.audio.mixer.lock().is_paused = true;
+        }
+        self.audio.update(OutputSettings {
+            rate: settings.sample_rate,
+            is_mono: settings.speaker_mode == SpeakerMode::Mono,
+        });
+        if let Some((_, voice)) = self.sound_preview
+            && !self.audio.mixer.lock().is_active(voice)
+        {
+            self.sound_preview = None;
+        }
+        self.sound_preview.is_some()
+    }
+
+    /// How loud the groups of the Audio Mixer are at the moment, for the left and the right
+    /// ear. 1 is as loud as possible.
+    pub fn mixer_levels(&self) -> Vec<[f32; 2]> {
+        self.audio.mixer.lock().levels()
+    }
+
+    /// The names of the groups in the Audio Mixer.
+    pub fn mixer_groups(&self) -> Vec<String> {
+        let groups = self.settings.mixer.groups.iter();
+        groups.map(|group| group.name.clone()).collect()
+    }
+
+    /// Lets the user listen to a sound, instead of the one before. `None` for silence.
+    pub fn preview_sound(&mut self, clip: Option<AssetId>) {
+        if let Some((_, voice)) = self.sound_preview.take() {
+            self.audio.mixer.lock().stop(voice);
+        }
+        let clip = clip.and_then(|clip| self.assets().audio(clip)).cloned();
+        self.sound_preview = clip.map(|clip| {
+            let id = clip.id;
+            (id, self.audio.mixer.lock().play_preview(clip))
+        });
+    }
+
+    /// Where the user is in a sound, in seconds. `None` if it is not being listened to.
+    pub fn sound_preview(&self, clip: AssetId) -> Option<f32> {
+        let (_, voice) = self.sound_preview.filter(|(id, _)| *id == clip)?;
+        Some(self.audio.mixer.lock().time(voice).unwrap_or(0.0))
     }
 
     /// Lets the user interfaces of the game react to the input of this frame.
@@ -711,25 +942,38 @@ impl SceneEditor {
         if let Some(mut physics) = world.get_resource_mut::<Physics>() {
             physics.configure(PhysicsConfig::new(&self.settings.physics), delta);
         }
+        if let Some(mut physics) = world.get_resource_mut::<Physics2D>() {
+            physics.configure(Physics2DConfig::new(&self.settings.physics_2d), delta);
+        }
         // Without scripts nobody sees where objects are between two steps.
         let has_scripts = self.scripting.is_running();
         if count > 0 && has_scripts {
             Physics::hide_interpolation(world);
+            Physics2D::hide_interpolation(world);
         }
         let start = Instant::now();
         for _ in 0..count {
             self.scripting.fixed_update(&mut self.scene);
+            let output = Animators::fixed_update(self.scene.world_mut(), delta);
+            self.scripting.send_animations(&mut self.scene, &output);
             let step_start = Instant::now();
-            let messages = Physics::step(self.scene.world_mut(), has_scripts);
+            let world = self.scene.world_mut();
+            let mut messages = Physics::step(world, has_scripts);
+            messages.append(&mut Physics2D::step(world, has_scripts));
             self.physics_stats.step_time = step_start.elapsed();
             self.scripting.send_collisions(&mut self.scene, &messages);
             if start.elapsed() > MAX_FIXED_TIME {
                 break;
             }
         }
-        if let Some(physics) = self.scene.world().get_resource::<Physics>() {
-            self.physics_stats.active_bodies = physics.active_bodies();
-        }
+        let world = self.scene.world();
+        let bodies = world
+            .get_resource::<Physics>()
+            .map_or(0, Physics::active_bodies);
+        let bodies_2d = world
+            .get_resource::<Physics2D>()
+            .map_or(0, Physics2D::active_bodies);
+        self.physics_stats.active_bodies = bodies + bodies_2d;
     }
 
     /// The frame rate of the running game, or of the last one. Starts again with every
@@ -776,7 +1020,14 @@ impl SceneEditor {
         if self.scene.world().get_resource() != Some(&layers) {
             self.scene.world_mut().insert_resource(layers);
         }
+        let resolution = settings.graphics.shadows.resolution();
+        let shadows = ShadowQuality {
+            distance: resolution.map_or(0.0, |_| settings.graphics.shadow_distance),
+            resolution: resolution.unwrap_or(1),
+        };
+        self.scene.world_mut().insert_resource(shadows);
         self.settings = settings;
+        self.update_import_presets();
     }
 
     /// The size of the screen of the game in pixels, for canvases on it.
@@ -805,6 +1056,78 @@ impl SceneEditor {
         assets.set_texture_settings(path, settings)
     }
 
+    /// Changes how a model is imported, and saves that.
+    pub fn set_model_settings(
+        &mut self,
+        path: &Path,
+        settings: ModelSettings,
+    ) -> Result<(), ProjectError> {
+        let mut assets = self.scene.world_mut().resource_mut::<Assets>();
+        assets.set_model_settings(path, settings)
+    }
+
+    /// Changes a material without saving it, for example while a value is dragged.
+    pub fn set_material(&mut self, path: &Path, data: MaterialData) {
+        let mut assets = self.scene.world_mut().resource_mut::<Assets>();
+        assets.set_material(path, data);
+    }
+
+    /// Writes a changed material to its file.
+    pub fn save_material(&mut self, path: &Path) -> Result<(), ProjectError> {
+        let mut assets = self.scene.world_mut().resource_mut::<Assets>();
+        assets.save_material(path)
+    }
+
+    /// Makes a file with a material and returns its id.
+    pub fn create_material(
+        &mut self,
+        path: &Path,
+        data: MaterialData,
+    ) -> Result<AssetId, ProjectError> {
+        let mut assets = self.scene.world_mut().resource_mut::<Assets>();
+        assets.create_material(path, data)
+    }
+
+    /// Writes the materials in a model to files next to it, which the model uses from now
+    /// on. Those that were replaced already stay as they are.
+    pub fn extract_materials(&mut self, path: &Path) -> Result<(), ProjectError> {
+        let Some(model) = self.assets().model_at(path).cloned() else {
+            return Ok(());
+        };
+        let Ok(data) = model.data() else {
+            return Ok(());
+        };
+        let folder = path.parent().unwrap_or(path);
+        let mut settings = model.settings.clone();
+        for material in &data.materials {
+            let name = &material.asset.name;
+            let is_replaced = |id: &AssetId| self.assets().material(*id, 0).is_some();
+            if settings.materials.get(name).is_some_and(is_replaced) {
+                continue;
+            }
+            let file = file_name(name, "Material");
+            let file = unused_path(folder, &file, Some(MATERIAL_EXTENSION));
+            let id = self.create_material(&file, material.asset.data.clone())?;
+            settings.materials.insert(name.clone(), id);
+        }
+        self.set_model_settings(path, settings)
+    }
+
+    /// Creates the objects of a model and selects them. Reports problems in the log.
+    pub fn create_model(&mut self, model: AssetId, parent: Option<ObjectId>) -> Option<ObjectId> {
+        match models::create(&mut self.scene, model, parent) {
+            Ok(id) => {
+                self.select(Some(id));
+                Some(id)
+            }
+            // The library has reported why the file cannot be read.
+            Err(error) => {
+                log::error!("could not use the model: {error}");
+                None
+            }
+        }
+    }
+
     /// Imports files that were added or changed. Call regularly. A running game is not
     /// interrupted, unless its files are changed by the editor.
     pub(crate) fn poll_assets(&mut self, now: Instant) {
@@ -821,6 +1144,7 @@ impl SceneEditor {
         if let Some(changes) = self.assets().check() {
             let mut assets = self.scene.world_mut().resource_mut::<Assets>();
             assets.apply(changes);
+            self.update_prefabs();
             let actions = read_input_actions(self.assets());
             self.scripting.set_input_actions(actions);
         }
@@ -840,7 +1164,8 @@ impl SceneEditor {
     /// Makes the assets and scripts of a project available.
     pub(crate) fn open_project(&mut self, root: &Path, assets_folder: PathBuf) {
         self.stop();
-        self.selected_asset = None;
+        self.selected_assets.clear();
+        self.stage = None;
         let assets = Assets::new(AssetLibrary::open(assets_folder));
         self.scene.world_mut().insert_resource(assets);
         let registry = self.scene.registry().clone();
@@ -868,10 +1193,11 @@ impl SceneEditor {
             .unwrap_or_default();
         // First, so that scripts that require each other do not repeat forever.
         self.scene.add_script(id, class);
+        self.use_default_script_values(id, class);
         for required in requires {
             if self.scene.registry().get(&required).is_some() {
                 if !self.scene.has_component(id, &required) {
-                    self.scene.add_component(id, &required);
+                    self.add_component(id, &required);
                 }
             } else if !self.scene.scripts(id).iter().any(|s| s.class == required) {
                 self.add_script(id, &required);
@@ -900,12 +1226,13 @@ impl SceneEditor {
 
 #[cfg(test)]
 mod tests {
-    use engine_project::{Project, assets};
+    use engine_project::{Project, assets, sections::DefaultPreset};
     use engine_scene::{
         bevy_ecs::system::{Query, Res},
-        components::Transform,
+        components::{MeshRenderer, Transform},
+        engine_assets::animation::{AnimationClip, Property},
         templates::UiTemplate,
-        ui::Toggle,
+        ui::{Button, Image, Toggle},
     };
     use engine_scripting::engine_input::InputFrame;
 
@@ -976,6 +1303,232 @@ mod tests {
         assert!(!editor.can_redo());
     }
 
+    /// A project with an empty `Assets` folder, which is removed at the end.
+    struct TestProject(PathBuf);
+
+    impl TestProject {
+        fn open(editor: &mut SceneEditor, name: &str) -> Self {
+            let name = format!("engine_editor_{name}_{}", std::process::id());
+            let root = std::env::temp_dir().join(name);
+            let assets = root.join("Assets");
+            fs::create_dir_all(&assets).unwrap();
+            let library = AssetLibrary::open(assets);
+            editor
+                .scene_mut()
+                .world_mut()
+                .insert_resource(Assets::new(library));
+            Self(root)
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join("Assets").join(name)
+        }
+    }
+
+    impl Drop for TestProject {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn clips_open_on_the_object_that_plays_them() {
+        let mut editor = editor();
+        let _project = TestProject::open(&mut editor, "open_clip");
+        let object = editor.create(ObjectTemplate::Empty, None);
+        let clip = AnimationClip::default();
+        let used = editor.create_clip(object, "Used", &clip).unwrap();
+        let unused = editor.create_clip_file("Unused", &clip).unwrap();
+        // As after a click on the file.
+        editor.select(None);
+        assert_eq!(editor.open_clip(used), Some(object));
+        let session = editor.animation().unwrap();
+        assert_eq!((session.root(), session.reference()), (Some(object), used));
+
+        // Can be edited without an object.
+        assert_eq!(editor.open_clip(unused), None);
+        let session = editor.animation_mut().unwrap();
+        assert_eq!((session.root(), session.reference()), (None, unused));
+        assert!(session.is_editable());
+        session.is_previewing = true;
+        session.edit(|clip| {
+            let target = Property::new("", "engine.transform", "position.x");
+            clip.curve_mut(&target).set(1.0, 2.0);
+        });
+        editor.show_animation();
+        editor.hide_animation();
+        editor.close_animation();
+        assert_eq!(editor.assets().clip(unused).unwrap().length, 1.0);
+    }
+
+    #[test]
+    fn clips_of_models_show_their_keys() {
+        let mut editor = editor();
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test_projects/animation/animations/Assets");
+        let library = AssetLibrary::open(assets.clone());
+        let model = library.model_at(&assets.join("Models/Figure.glb")).unwrap();
+        let clip = ClipReference {
+            asset: model.id,
+            clip: model.data().unwrap().clips[0].id,
+        };
+        editor
+            .scene_mut()
+            .world_mut()
+            .insert_resource(Assets::new(library));
+        editor.select_clip(clip);
+        assert_eq!(editor.selected_clip(), Some(clip));
+        editor.open_clip(clip);
+        let session = editor.animation().unwrap();
+        assert!(!session.is_editable());
+        assert!(!session.clip().curves.is_empty());
+        // The model itself is something else.
+        let path = editor.selected_asset().map(Path::to_owned);
+        editor.select_asset(path);
+        assert_eq!(editor.selected_clip(), None);
+    }
+
+    #[test]
+    fn animators_play_the_copy_of_a_clip_in_a_model() {
+        let mut editor = editor();
+        let project = TestProject::open(&mut editor, "copy_clip");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test_projects/animation/animations/Assets/Models/Figure.glb");
+        let path = project.path("Figure.glb");
+        fs::copy(source, &path).unwrap();
+        let library = AssetLibrary::open(project.path(""));
+        editor
+            .scene_mut()
+            .world_mut()
+            .insert_resource(Assets::new(library));
+        let model = editor.assets().model_at(&path).unwrap();
+        let clip = ClipReference {
+            asset: model.id,
+            clip: model.data().unwrap().clips[0].id,
+        };
+        let object = editor.create(ObjectTemplate::Empty, None);
+        editor.add_clip(object, clip).unwrap();
+
+        editor.select_clip(clip);
+        editor.copy_model_clip(clip).unwrap();
+        let session = editor.animation().unwrap();
+        assert!(session.is_editable());
+        assert_eq!(session.root(), Some(object));
+        let copy = session.reference();
+        assert_eq!(editor.clips_of(object), [copy]);
+        let path = editor.assets().clip(copy).unwrap().path.clone();
+        assert_eq!(editor.selected_asset(), path.as_deref());
+    }
+
+    #[test]
+    fn changes_become_keys_while_recording() {
+        let mut editor = editor();
+        let project = TestProject::open(&mut editor, "recording");
+        let path = project.path("Move.anim");
+        let clip = editor.write_file(&path, &AnimationClip::default()).unwrap();
+        let root = editor.create(ObjectTemplate::Empty, None);
+        let arm = editor.create(ObjectTemplate::Empty, Some(root));
+        editor.scene_mut().set_name(arm, "Arm");
+        set_x(&mut editor, arm, 2.0);
+        editor.record_changes();
+        let steps = editor.undo.len();
+
+        let clip = ClipReference {
+            asset: clip,
+            clip: 0,
+        };
+        editor.open_animation(root, clip);
+        let session = editor.animation_mut().unwrap();
+        (session.time, session.is_previewing, session.is_recording) = (1.0, true, true);
+        editor.show_animation();
+        // As a window would do it.
+        set_x(&mut editor, arm, 5.0);
+        editor.hide_animation();
+        assert_eq!(x(&editor, arm), 2.0);
+        editor.record_changes();
+        // The scene is as before, and the file is one step.
+        assert_eq!(editor.undo.len(), steps + 1);
+        let keys = |editor: &SceneEditor| {
+            let clip = editor.assets().clip(clip).unwrap().clone();
+            let curves = clip.clip.curves.iter();
+            let keys = curves.map(|c| (c.target.path.clone(), c.curve.at(0.0), c.curve.at(1.0)));
+            keys.collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&editor), [("Arm".to_owned(), 2.0, 5.0)]);
+        editor.show_animation();
+        assert_eq!(x(&editor, arm), 5.0);
+        editor.hide_animation();
+
+        // Without recording, the user changes the object itself.
+        editor.animation_mut().unwrap().is_recording = false;
+        editor.show_animation();
+        set_x(&mut editor, arm, 7.0);
+        editor.record_changes();
+        assert_eq!(x(&editor, arm), 7.0);
+        assert!(!editor.animation().unwrap().is_previewing);
+
+        editor.undo();
+        assert_eq!(x(&editor, arm), 2.0);
+        editor.undo();
+        assert!(keys(&editor).is_empty());
+        editor.show_animation();
+        assert!(editor.animation().unwrap().clip().is_empty());
+        editor.redo();
+        assert_eq!(keys(&editor).len(), 1);
+    }
+
+    #[test]
+    fn new_objects_use_the_presets_of_the_project() {
+        let mut editor = editor();
+        let project = TestProject::open(&mut editor, "presets");
+        let button = editor.create(ObjectTemplate::Ui(UiTemplate::Button), None);
+        editor
+            .scene_mut()
+            .edit_component(button, |button: &mut Button| button.fade_duration = 3.0);
+        let mut preset = editor.preset_of(button, "engine.button").unwrap();
+        let folder = project.path("");
+        let path = editor
+            .create_preset(&folder, "Slow Button", &preset)
+            .unwrap();
+        let slow = editor.assets().preset_at(&path).unwrap().id;
+        // For images of buttons only.
+        preset.target = "engine.image".to_owned();
+        preset.values = serde_json::json!({"color": {"r": 1.0, "g": 0.0, "b": 0.0, "a": 1.0}});
+        let path = editor.create_preset(&folder, "Red", &preset).unwrap();
+        let red = editor.assets().preset_at(&path).unwrap().id;
+        let mut settings = GameSettings::default();
+        for (target, filter, preset) in [
+            ("engine.button", "", slow),
+            ("engine.image", "button", red),
+            ("engine.sprite_renderer", "", red),
+        ] {
+            let filter = filter.to_owned();
+            let preset = DefaultPreset { filter, preset };
+            settings
+                .presets
+                .defaults
+                .insert(target.to_owned(), vec![preset]);
+        }
+        editor.set_settings(settings);
+
+        let button = editor.create(ObjectTemplate::Ui(UiTemplate::Button), None);
+        let panel = editor.create(ObjectTemplate::Ui(UiTemplate::Panel), None);
+        let color = |id| editor.scene().component::<Image>(id).unwrap().color;
+        assert_eq!((color(button).g, color(panel).g), (0.0, 1.0));
+        let scene = editor.scene();
+        assert_eq!(
+            scene.component::<Button>(button).unwrap().fade_duration,
+            3.0
+        );
+        // Also for components that are added or reset, but not one for something else.
+        let id = editor.create(ObjectTemplate::Empty, None);
+        editor.add_component(id, "engine.button");
+        editor.add_component(id, "engine.sprite_renderer");
+        let scene = editor.scene();
+        assert_eq!(scene.component::<Button>(id).unwrap().fade_duration, 3.0);
+        assert!(scene.has_component(id, "engine.sprite_renderer"));
+    }
+
     /// Without scripts, and therefore without .NET.
     #[test]
     fn user_interfaces_react_while_playing() {
@@ -1031,6 +1584,9 @@ mod tests {
             );
             let project = Project::open(&folder).unwrap();
             let assets = AssetLibrary::open(project.assets_folder());
+            for model in assets.models() {
+                assert!(model.data().is_ok(), "{}: {}", folder.display(), model.id);
+            }
             let files = assets.all_input_actions().len();
             assert_eq!(read_input_actions(&assets).len(), files);
             let scenes = assets::list(&project.assets_folder().join("Scenes")).unwrap();
@@ -1040,6 +1596,10 @@ mod tests {
                 let scene = editor.scene();
                 for id in scene.descendants(None) {
                     assert!(scene.unused_components(id).is_empty(), "{id:?}");
+                    if let Some(renderer) = scene.component::<MeshRenderer>(id) {
+                        let mesh = renderer.mesh;
+                        assert!(assets.mesh(mesh.asset, mesh.mesh).is_some(), "{id:?}");
+                    }
                 }
             }
         }
@@ -1100,6 +1660,30 @@ mod tests {
         editor.stop();
         assert_eq!(y(&editor), 0.0);
         assert_eq!(editor.physics_stats().active_bodies, 0);
+    }
+
+    #[test]
+    fn sprites_fall_while_playing() {
+        let mut editor = editor();
+        let ground = editor.create(ObjectTemplate::StaticSprite, None);
+        let id = editor.create(ObjectTemplate::DynamicSprite, None);
+        let place = |editor: &mut SceneEditor, id, y| {
+            let edit = |t: &mut Transform| t.position.y = y;
+            editor.scene_mut().edit_component(id, edit);
+        };
+        place(&mut editor, ground, -10.0);
+        place(&mut editor, id, 0.0);
+        editor.play();
+        let start = Instant::now();
+        for frame in 0..=100 {
+            editor.update(start + Duration::from_millis(10) * frame);
+        }
+        let y = |editor: &SceneEditor, id| editor.scene().world_matrix(id).w_axis.y;
+        assert!((y(&editor, id) + 4.905).abs() < 0.2, "{}", y(&editor, id));
+        assert_eq!(y(&editor, ground), -10.0);
+        assert_eq!(editor.physics_stats().active_bodies, 1);
+        editor.stop();
+        assert_eq!(y(&editor, id), 0.0);
     }
 
     #[test]

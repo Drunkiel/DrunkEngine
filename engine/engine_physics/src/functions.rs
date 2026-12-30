@@ -10,7 +10,7 @@ use rapier3d::{dynamics::RigidBody, math::Pose};
 
 use crate::physics::Physics;
 
-/// Makes the functions of physics components known to scripts.
+/// Makes the functions of 3D physics components known to scripts.
 pub fn register_functions(registry: &mut ComponentRegistry) {
     let Some(rigidbody) = registry.extend::<Rigidbody>(RIGIDBODY) else {
         return;

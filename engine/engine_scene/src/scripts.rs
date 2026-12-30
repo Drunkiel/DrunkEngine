@@ -49,10 +49,13 @@ pub fn referenced_object(value: &Value) -> Option<ObjectId> {
 
 /// Makes references to copied objects refer to the copies.
 pub(crate) fn replace_references(value: &mut Value, new_ids: &HashMap<ObjectId, ObjectId>) {
-    if let Some(id) = referenced_object(value)
-        && let Some(new_id) = new_ids.get(&id)
-    {
-        *value = object_reference(*new_id);
+    map_references(value, &|id| Some(new_ids.get(&id).copied().unwrap_or(id)));
+}
+
+/// Replaces the object that a value refers to. `None` stands for no object.
+pub(crate) fn map_references(value: &mut Value, map: &dyn Fn(ObjectId) -> Option<ObjectId>) {
+    if let Some(id) = referenced_object(value) {
+        *value = map(id).map_or(Value::Null, object_reference);
     }
 }
 

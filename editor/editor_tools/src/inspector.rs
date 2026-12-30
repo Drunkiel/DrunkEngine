@@ -1,12 +1,12 @@
 use std::path::Path;
 
-use egui::{
-    Align, CollapsingHeader, ComboBox, Id, Layout, Popup, RichText, ScrollArea, TextEdit, Ui,
-    collapsing_header::CollapsingState, vec2,
-};
+use egui::{ComboBox, Id, Popup, ScrollArea, Ui, vec2};
 use engine_editor::{
-    EditorContext, EditorWindow, PlayState, SceneEditor,
-    engine_assets::is_input_actions,
+    EditorCommand, EditorContext, EditorWindow, PlayState, SceneEditor, component_icon,
+    engine_assets::{
+        animation::ClipReference, is_audio, is_clip, is_controller, is_image, is_input_actions,
+        is_material, is_model, is_prefab, is_preset,
+    },
     engine_scene::{
         ComponentInfo, MAX_LAYER, ObjectId, ObjectReference, Scene,
         components::Transform,
@@ -14,11 +14,20 @@ use engine_editor::{
         interop::{FieldType, InteropValue, ValueType},
         ui::{RECT_TRANSFORM, is_element},
     },
-    theme,
+    object_icon,
+    theme::{self, SectionHeader, icons, kind},
 };
 
 use crate::{
-    event_ui, input_ui, rect_ui,
+    ANIMATION_ID, ANIMATOR_ID,
+    animation_window::copy_button,
+    audio_ui::AudioInspector,
+    event_ui, input_ui,
+    material_ui::MaterialInspector,
+    model_ui::{self, ModelInspector},
+    prefab_ui::{self, InstanceInspector, Request},
+    preset_ui::{self, PresetInspector},
+    rect_ui,
     reflect_ui::{self, FieldPart, Mixed, Sources},
     script_ui,
     shared::Shared,
@@ -27,6 +36,9 @@ use crate::{
 
 /// Components that every object has and that cannot be removed.
 const REQUIRED_COMPONENT: &str = "engine.transform";
+
+/// Components with a list of materials.
+const RENDERERS: [&str; 2] = ["engine.mesh_renderer", "engine.skinned_mesh_renderer"];
 
 /// Shows and changes the components of the selected object.
 ///
@@ -37,53 +49,167 @@ pub struct Inspector {
     search: String,
     shared: Shared,
     texture: TextureInspector,
+    model: ModelInspector,
+    material: MaterialInspector,
+    preset: PresetInspector,
+    audio: AudioInspector,
+    instance: InstanceInspector,
 }
 
 impl EditorWindow for Inspector {
     fn ui(&mut self, ui: &mut Ui, ctx: &mut EditorContext<'_>) {
+        if let Some(clip) = ctx.scene().selected_clip() {
+            model_clip(ui, ctx, clip);
+            return;
+        }
         if let Some(path) = ctx.scene().selected_asset().map(Path::to_owned) {
             if is_input_actions(&path) {
                 input_ui::file(ui, ctx, &path);
+            } else if is_model(&path) {
+                self.model.show(ui, ctx, &path);
+            } else if is_material(&path) {
+                self.material.show(ui, ctx, &path);
+            } else if is_preset(&path) {
+                self.preset.show(ui, ctx, &path);
+            } else if is_clip(&path) || is_controller(&path) {
+                animation_file(ui, ctx, &path);
+            } else if is_audio(&path) {
+                self.audio.show(ui, ctx, &path);
+            } else if is_prefab(&path) {
+                prefab_ui::file(ui, ctx, &path);
             } else {
                 self.texture.show(ui, ctx, &path);
             }
             return;
         }
+        if !ctx.scene().selected_assets().is_empty() {
+            self.files(ui, ctx);
+            return;
+        }
         let scene = ctx.scene_mut();
         let objects = scene.selected();
         let Some(id) = objects.last().copied() else {
+            let text = "Select an object or a file to see what it consists of.";
+            theme::empty_state(ui, icons::INSPECTOR, text);
             return;
         };
         self.shared.update(scene, &objects);
         let revision = scene.scene().revision();
+        let mut request = None;
         // Controls keep their state per object, not per position in the window.
         ui.push_id((id, objects.len()), |ui| {
             header(ui, scene, &objects, &self.shared);
-            ui.separator();
+            if objects.len() == 1 {
+                request = self.instance.show(ui, scene, id);
+                self.shared.changed_parts = self.instance.changed_parts(id);
+            } else {
+                self.instance.clear();
+                self.shared.changed_parts.clear();
+            }
+            ui.add_space(theme::SPACE);
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for component in self.shared.components.clone() {
                         component_ui(ui, scene, &objects, component, &self.shared);
-                        ui.separator();
                     }
                     if objects.len() == 1 {
                         for component in scene.scene().unused_components(id) {
                             unused_component_ui(ui, scene, id, &component);
-                            ui.separator();
                         }
                     }
                     script_ui::scripts(ui, scene, &objects, &self.shared);
                     if self.shared.has_hidden {
                         ui.weak("Components that only some of the objects have are not shown.");
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(theme::SPACE);
                     ui.vertical_centered(|ui| self.add_component(ui, scene, &objects));
                 });
         });
         // A running game changes the scene all the time, a stopped one only for the user.
         if scene.play_state() == PlayState::Stopped && scene.scene().revision() != revision {
             self.shared.refresh();
+        }
+        let file = |prefab| Some(scene.assets().prefab(prefab)?.path.clone());
+        match request {
+            Some(Request::Open(prefab)) => {
+                if let Some(path) = file(prefab) {
+                    ctx.send(EditorCommand::OpenPrefab(path));
+                }
+            }
+            Some(Request::ShowFile(prefab)) => {
+                let path = file(prefab);
+                scene.select_asset(path);
+            }
+            None => {}
+        }
+    }
+}
+
+/// An animation of a model.
+fn model_clip(ui: &mut Ui, ctx: &mut EditorContext<'_>, reference: ClipReference) {
+    let assets = ctx.scene().assets().clone();
+    let Some(clip) = assets.clip(reference) else {
+        return;
+    };
+    theme::item_header(ui, icons::CLIP, kind::ANIMATION, &clip.name);
+    theme::property(ui, "Length", |ui| {
+        ui.label(format!("{:.2} s", clip.length));
+    });
+    theme::property(ui, "Bones", |ui| {
+        ui.label(clip.clip.bones.len().to_string());
+    });
+    theme::property(ui, "Loop Time", |ui| {
+        ui.label(if clip.clip.loop_time { "Yes" } else { "No" });
+    });
+    ui.weak("The clip is a part of the model. Loop Time is in the settings of the model.");
+    ui.add_space(theme::SPACE);
+    ui.horizontal(|ui| {
+        if ui.button("Open Animation Window").clicked()
+            || copy_button(ui, ctx.scene_mut(), reference)
+        {
+            ctx.open_window(ANIMATION_ID);
+        }
+    });
+}
+
+/// A clip or controller, which have windows of their own.
+fn animation_file(ui: &mut Ui, ctx: &mut EditorContext<'_>, path: &Path) {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let assets = ctx.scene().assets().clone();
+    if let Some(clip) = assets.clip_at(path) {
+        theme::item_header(ui, icons::CLIP, kind::ANIMATION, &name);
+        let mut data = clip.clip.clone();
+        theme::property(ui, "Length", |ui| {
+            ui.label(format!("{:.2} s", clip.length));
+        });
+        let range = Some(&(1.0..=1000.0));
+        let rate = &mut data.frame_rate;
+        let mut changed = reflect_ui::number_row(ui, "Frames Per Second", rate, range, 0.5, false);
+        changed |= reflect_ui::bool_row(ui, "Loop Time", &mut data.loop_time, false);
+        if changed
+            && data != clip.clip
+            && let Err(error) = ctx.scene_mut().write_file(path, &data)
+        {
+            log::error!("could not save the clip: {error}");
+        }
+        ui.add_space(theme::SPACE);
+        if ui.button("Open Animation Window").clicked() {
+            ctx.open_window(ANIMATION_ID);
+        }
+        return;
+    }
+    theme::item_header(ui, icons::ANIMATOR, kind::ANIMATION, &name);
+    if let Some(controller) = assets.controller_at(path) {
+        let states: usize = controller.data.layers.iter().map(|l| l.states.len()).sum();
+        ui.weak(format!(
+            "{} parameters, {} layers, {states} states",
+            controller.data.parameters.len(),
+            controller.data.layers.len()
+        ));
+        ui.add_space(theme::SPACE);
+        if ui.button("Open Animator Window").clicked() {
+            ctx.open_window(ANIMATOR_ID);
         }
     }
 }
@@ -95,11 +221,10 @@ fn header(ui: &mut Ui, scene: &mut SceneEditor, objects: &[ObjectId], shared: &S
     let Some(object) = scene.scene().object(id) else {
         return;
     };
-    if objects.len() > 1 {
-        ui.weak(format!("{} objects", objects.len()));
-    }
     let (mut active, mut name) = (object.active, object.name.clone());
+    let (icon, color) = object_icon(scene.scene(), id);
     ui.horizontal(|ui| {
+        theme::large_icon(ui, icon, color);
         if reflect_ui::checkbox(ui, &mut active, "", shared.active_differs) {
             for id in objects {
                 scene.scene_mut().set_active(*id, active);
@@ -111,6 +236,9 @@ fn header(ui: &mut Ui, scene: &mut SceneEditor, objects: &[ObjectId], shared: &S
             }
         }
     });
+    if objects.len() > 1 {
+        ui.weak(format!("{} objects are selected", objects.len()));
+    }
     layer_row(ui, scene, objects, id, shared.layers_differ);
 }
 
@@ -223,15 +351,27 @@ fn component_ui(
     let Some(info) = registry.get(component) else {
         return;
     };
-    let state = CollapsingState::load_with_default_open(ui.ctx(), Id::new(component), true);
-    let (_, title, _) = state
-        .show_header(ui, |ui| {
-            ui.label(RichText::new(info.name()).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button("…", |ui| component_menu(ui, scene, objects, component));
-            });
-        })
-        .body_unindented(|ui| {
+    let (icon, color) = component_icon(component);
+    let is_changed = shared.is_changed("components", component);
+    let header = SectionHeader {
+        // As the names of objects that come from a prefab.
+        title_color: if is_changed {
+            kind::PREFAB
+        } else {
+            theme::TEXT_STRONG
+        },
+        ..SectionHeader::new(icon, color, info.name())
+    };
+    let section = theme::section(ui, Id::new(component), header, |ui| {
+        theme::icon_menu(ui, icons::MORE, "Reset or remove", |ui| {
+            component_menu(ui, scene, objects, component);
+        });
+        if component != REQUIRED_COMPONENT {
+            preset_ui::object_menu(ui, scene, objects, component);
+        }
+    });
+    if section.is_open {
+        theme::section_body(ui, |ui| {
             let mixed = shared.component(component);
             let changed = if component == REQUIRED_COMPONENT {
                 transform_ui(ui, scene, *id, &mixed)
@@ -247,9 +387,11 @@ fn component_ui(
                 let mut changed = Vec::new();
                 let assets = scene.assets().clone();
                 let sorting_layers = scene.sorting_layers().to_vec();
+                let mixer_groups = scene.mixer_groups();
                 let sources = Sources {
                     assets: &assets,
                     sorting_layers: &sorting_layers,
+                    mixer_groups: &mixer_groups,
                 };
                 scene.scene_mut().edit_reflected(*id, component, |value| {
                     let value = value.as_partial_reflect_mut();
@@ -259,10 +401,14 @@ fn component_ui(
                 changed
             };
             copy_to_others(scene.scene_mut(), *id, others, component, &changed);
+            if RENDERERS.contains(&component) {
+                model_ui::renderer(ui, scene, objects, &mixed);
+            }
             event_ui::show(ui, scene, objects, component, &mixed);
         });
-    title
-        .response
+    }
+    section
+        .header
         .context_menu(|ui| component_menu(ui, scene, objects, component));
 }
 
@@ -292,14 +438,14 @@ fn copy_to_others(
 
 fn component_menu(ui: &mut Ui, scene: &mut SceneEditor, objects: &[ObjectId], component: &str) {
     theme::style_menu(ui);
-    if theme::menu_item(ui, "Reset", false).clicked() {
+    if theme::menu_entry(ui, icons::RESET, theme::TEXT, "Reset").clicked() {
         for id in objects {
-            scene.scene_mut().add_component(*id, component);
+            scene.add_component(*id, component);
         }
         ui.close();
     }
     ui.add_enabled_ui(component != REQUIRED_COMPONENT, |ui| {
-        if theme::menu_item(ui, "Remove Component", false).clicked() {
+        if theme::menu_entry(ui, icons::TRASH, theme::TEXT, "Remove Component").clicked() {
             for id in objects {
                 scene.scene_mut().remove_component(*id, component);
             }
@@ -341,9 +487,12 @@ fn transform_ui(
 }
 
 fn unused_component_ui(ui: &mut Ui, scene: &mut SceneEditor, id: ObjectId, component: &str) {
-    CollapsingHeader::new(RichText::new(component).color(theme::WARNING))
-        .default_open(true)
-        .show(ui, |ui| {
+    let header = SectionHeader {
+        title_color: theme::WARNING,
+        ..SectionHeader::new(icons::COMPONENT, theme::WARNING, component)
+    };
+    if theme::section(ui, Id::new(component), header, |_| {}).is_open {
+        theme::section_body(ui, |ui| {
             ui.label(
                 "This component cannot be used. Its plugin is missing, or the scene file \
                  has values that do not fit. It is kept when the scene is saved.",
@@ -352,23 +501,43 @@ fn unused_component_ui(ui: &mut Ui, scene: &mut SceneEditor, id: ObjectId, compo
                 scene.scene_mut().remove_component(id, component);
             }
         });
+    }
 }
 
 impl Inspector {
+    /// Several files are selected.
+    fn files(&mut self, ui: &mut Ui, ctx: &mut EditorContext<'_>) {
+        let paths = ctx.scene().selected_assets().to_vec();
+        ui.label(theme::title(format!("{} files are selected", paths.len())));
+        ui.add_space(theme::SPACE);
+        let are_images = paths.iter().all(|path| is_image(path));
+        if let Some(path) = paths.last().filter(|_| are_images) {
+            self.texture.show(ui, ctx, path);
+            return;
+        }
+        ui.weak(
+            "Settings of several files can only be changed together if all of them are images.",
+        );
+        ui.add_space(theme::SPACE);
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for path in &paths {
+                    ui.label(path.file_name().unwrap_or_default().to_string_lossy());
+                }
+            });
+    }
+
     fn add_component(&mut self, ui: &mut Ui, scene: &mut SceneEditor, objects: &[ObjectId]) {
-        let button = ui.add_sized(vec2(200.0, 22.0), egui::Button::new("Add Component"));
+        let button = ui.add_sized(vec2(220.0, 28.0), egui::Button::new("Add Component"));
         if button.clicked() {
             self.search.clear();
         }
         Popup::menu(&button)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                ui.set_width(200.0);
-                let field = ui.add(
-                    TextEdit::singleline(&mut self.search)
-                        .hint_text("Search")
-                        .desired_width(f32::INFINITY),
-                );
+                ui.set_width(260.0);
+                let field = theme::search_field(ui, &mut self.search, "Search");
                 if button.clicked() {
                     field.request_focus();
                 }
@@ -377,24 +546,25 @@ impl Inspector {
                 // Only what all objects have already is left out.
                 let present = &self.shared.components;
                 let search = self.search.to_lowercase();
-                ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                     let mut is_empty = true;
-                    let mut item = |ui: &mut Ui, name: &str| {
+                    let mut item = |ui: &mut Ui, (icon, color), name: &str| {
                         if !name.to_lowercase().contains(&search) {
                             return false;
                         }
                         is_empty = false;
-                        let clicked = theme::menu_item(ui, name, false).clicked();
+                        let clicked = theme::menu_entry(ui, icon, color, name).clicked();
                         if clicked {
                             ui.close();
                         }
                         clicked
                     };
                     for info in registry.iter() {
-                        if !present.contains(&info.id()) && item(ui, info.name()) {
+                        let icon = component_icon(info.id());
+                        if !present.contains(&info.id()) && item(ui, icon, info.name()) {
                             for id in objects {
                                 if !scene.scene().has_component(*id, info.id()) {
-                                    scene.scene_mut().add_component(*id, info.id());
+                                    scene.add_component(*id, info.id());
                                 }
                             }
                         }
@@ -402,7 +572,8 @@ impl Inspector {
                     let mut added = None;
                     for class in scene.scripting().classes() {
                         let is_present = self.shared.scripts.contains(&class.name);
-                        if !is_present && item(ui, &script_ui::title(&class.name)) {
+                        let icon = (icons::SCRIPT, kind::SCRIPT);
+                        if !is_present && item(ui, icon, &script_ui::title(&class.name)) {
                             added = Some(class.name.clone());
                         }
                     }

@@ -4,7 +4,7 @@ use std::{
     thread,
 };
 
-use egui::{Context, Frame, Id, Modal, RichText, TextEdit, Ui};
+use egui::{Context, Id, Modal, RichText, TextEdit, Ui};
 
 use crate::theme;
 
@@ -65,7 +65,7 @@ impl ProjectDialog {
 
     pub fn show(&mut self, ctx: &Context) -> DialogResult {
         self.receive_folder();
-        let frame = Frame::popup(&ctx.global_style()).inner_margin(10);
+        let frame = theme::dialog_frame(&ctx.global_style());
         let modal = Modal::new(Id::new("project_dialog"))
             .frame(frame)
             .show(ctx, |ui| {
@@ -87,7 +87,7 @@ impl ProjectDialog {
             Kind::Open => ("Open Project", "Folder", "Open"),
         };
         ui.heading(title);
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         if let Kind::Create { name } = &mut self.kind {
             theme::property(ui, "Name", |ui| {
                 ui.add(TextEdit::singleline(name).desired_width(f32::INFINITY));
@@ -105,7 +105,7 @@ impl ProjectDialog {
         if let Some(error) = &self.error {
             ui.label(RichText::new(error).color(theme::ERROR));
         }
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         let mut result = DialogResult::Pending;
         ui.horizontal(|ui| {
             if ui.button(confirm).clicked() {

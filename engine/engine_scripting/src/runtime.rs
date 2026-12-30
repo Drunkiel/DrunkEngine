@@ -24,6 +24,7 @@ struct ManagedFunctions {
     fixed_update: unsafe extern "C" fn(),
     send_collisions: unsafe extern "C" fn(*const CollisionMessage, i32),
     update: unsafe extern "C" fn(),
+    send_animation_events: unsafe extern "C" fn(*const u8, i32),
     late_update: unsafe extern "C" fn(),
     stop: unsafe extern "C" fn(),
     save_values: unsafe extern "C" fn(u64),
@@ -124,6 +125,12 @@ impl Runtime {
     pub fn update(self) {
         // SAFETY: takes no pointers.
         unsafe { (self.0.update)() }
+    }
+
+    /// `events` is JSON.
+    pub fn send_animation_events(self, events: &str) {
+        // SAFETY: the text is valid during the call.
+        unsafe { (self.0.send_animation_events)(events.as_ptr(), length(events.len())) }
     }
 
     pub fn late_update(self) {

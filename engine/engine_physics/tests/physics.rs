@@ -10,10 +10,13 @@ use engine_physics::{
 use engine_project::sections::PhysicsSettings;
 use engine_scene::{
     ComponentRegistry, ObjectId, ObjectReference, Scene,
+    assets::Assets,
     components::Transform,
+    engine_assets::{AssetLibrary, ModelSettings},
     glam::{Vec3, vec3},
     interop::InteropValue,
     mesh::PrimitiveMesh,
+    models,
     physics::{
         BoxCollider, FixedJoint, HingeJoint, RIGIDBODY, Rigidbody, SphereCollider, SpringJoint,
     },
@@ -86,6 +89,53 @@ fn active_bodies(scene: &Scene) -> usize {
 }
 
 #[test]
+fn models_collide_with_their_triangles_or_as_a_convex_shape() {
+    let folder = std::env::temp_dir().join(format!("engine_physics_{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("Bowl.obj");
+    // An upside-down pyramid without a lid: four sides that meet at the bottom.
+    let text = "v 0 0 0\nv -2 1 -2\nv 2 1 -2\nv 2 1 2\nv -2 1 2\n\
+                f 1 3 2\nf 1 4 3\nf 1 5 4\nf 1 2 5\n";
+    std::fs::write(&path, text).unwrap();
+    let mut library = AssetLibrary::open(folder.clone());
+    let settings = ModelSettings {
+        generate_colliders: true,
+        ..ModelSettings::default()
+    };
+    library.set_model_settings(&path, settings).unwrap();
+    let model = library.model_at(&path).unwrap().id;
+
+    let mut scene = scene();
+    scene.world_mut().insert_resource(Assets::new(library));
+    let still = models::create(&mut scene, model, None).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    // Physics moves this one, so its collider has no dent.
+    let moving = models::create(&mut scene, model, None).unwrap();
+    scene.edit_component(moving, |t: &mut Transform| {
+        t.position = vec3(10.0, -5.0, 0.0)
+    });
+    scene.add_component(moving, RIGIDBODY);
+    scene.edit_component(moving, |body: &mut Rigidbody| {
+        body.use_gravity = false;
+        body.mass = 1000.0;
+        body.freeze_rotation_x = true;
+        body.freeze_rotation_z = true;
+    });
+    let balls = [0.0, 10.0].map(|x| {
+        let ball = add_body(&mut scene, PrimitiveMesh::Sphere, vec3(x, 2.0, 0.0));
+        scene.edit_component(ball, |t: &mut Transform| t.scale = Vec3::splat(0.4));
+        ball
+    });
+    start(&mut scene);
+    run(&mut scene, 3.0);
+    let inside = position(&scene, balls[0]);
+    assert!(inside.y > 0.1 && inside.y < 0.6, "{inside}");
+    assert_eq!(position(&scene, still), Vec3::ZERO);
+    let on_top = position(&scene, balls[1]);
+    assert!(on_top.y > -4.0, "{on_top}");
+}
+
+#[test]
 fn objects_fall_and_come_to_rest() {
     let mut scene = scene();
     add(&mut scene, PrimitiveMesh::Plane, Vec3::ZERO);
@@ -144,7 +194,7 @@ fn layers_decide_what_collides() {
     let ghost = add_body(&mut scene, PrimitiveMesh::Cube, vec3(2.0, 0.6, 0.0));
     scene.set_layer(ghost, 31);
     let mut settings = PhysicsSettings::default();
-    settings.set_layers_collide(31, 3, false);
+    settings.ignored_layers.set_collide(31, 3, false);
     start_with(&mut scene, &settings);
     run(&mut scene, 1.0);
     assert!(position(&scene, normal).y > 0.4);

@@ -1,4 +1,4 @@
-use bevy_ecs::component::Component;
+use bevy_ecs::{component::Component, entity::Entity, hierarchy::ChildOf, world::World};
 use std::collections::HashMap;
 
 use bevy_reflect::{
@@ -82,16 +82,22 @@ pub(crate) fn replace_references(
     value: &mut dyn PartialReflect,
     new_ids: &HashMap<ObjectId, ObjectId>,
 ) -> bool {
+    map_references(value, &|id| Some(new_ids.get(&id).copied().unwrap_or(id)))
+}
+
+/// Replaces all objects that are referred to. `None` stands for no object. Returns whether
+/// that changed anything.
+pub(crate) fn map_references(
+    value: &mut dyn PartialReflect,
+    map: &dyn Fn(ObjectId) -> Option<ObjectId>,
+) -> bool {
     if let Some(reference) = value.try_downcast_mut::<ObjectReference>() {
-        let copy = reference.get().and_then(|id| new_ids.get(&id));
-        if let Some(copy) = copy {
-            *reference = ObjectReference::new(Some(*copy));
-        }
-        return copy.is_some();
+        let new = ObjectReference::new(reference.get().and_then(map));
+        return std::mem::replace(reference, new) != new;
     }
     let mut changed = false;
     let mut replace = |value: Option<&mut dyn PartialReflect>| {
-        changed |= value.is_some_and(|value| replace_references(value, new_ids));
+        changed |= value.is_some_and(|value| map_references(value, map));
     };
     match value.reflect_mut() {
         ReflectMut::Struct(value) => {
@@ -115,4 +121,16 @@ impl GameObject {
     pub fn id(&self) -> ObjectId {
         self.id
     }
+}
+
+/// Whether an object and all its parents are active.
+pub fn is_active(world: &World, entity: Entity) -> bool {
+    let mut current = Some(entity);
+    while let Some(entity) = current {
+        if !world.get::<GameObject>(entity).is_some_and(|o| o.active) {
+            return false;
+        }
+        current = world.get::<ChildOf>(entity).map(ChildOf::parent);
+    }
+    true
 }

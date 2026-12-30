@@ -57,7 +57,8 @@ pub struct RayHit {
     pub object: u64,
     /// The object with the Rigidbody that the collider belongs to, or 0.
     pub body: u64,
-    /// The position of the component in [`COLLIDERS`](engine_scene::physics::COLLIDERS).
+    /// The position of the component in [`COLLIDERS`](engine_scene::physics::COLLIDERS)
+    /// followed by [`COLLIDERS_2D`](engine_scene::physics_2d::COLLIDERS_2D).
     pub collider: u32,
     pub distance: f32,
     pub point: Vec3,

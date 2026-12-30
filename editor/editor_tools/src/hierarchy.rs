@@ -1,21 +1,32 @@
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use egui::{
-    Id, Key, Label, Rect, Response, RichText, ScrollArea, Sense, Shape, Stroke, Ui, UiBuilder,
-    pos2, vec2,
+    Id, Key, Label, Rect, Response, RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder, pos2, vec2,
 };
 use engine_editor::{
-    EditorContext, EditorWindow, SceneEditor,
-    engine_scene::{ObjectId, Scene, templates::ObjectTemplate},
-    object_menu, theme,
+    EditorCommand, EditorContext, EditorWindow, SceneEditor,
+    engine_assets::{AssetId, animation::ClipReference},
+    engine_scene::{
+        ObjectId, Scene,
+        animation::{ANIMATOR, Animator},
+        assets::{ControllerReference, SpriteReference},
+        templates::ObjectTemplate,
+    },
+    object_icon, object_menu,
+    theme::{self, ROW_HEIGHT, icons, kind},
 };
 
 use crate::{
+    asset_fields::{
+        DraggedClip, DraggedController, DraggedGroup, DraggedModel, DraggedPrefab, released,
+    },
     renaming::{Renaming, RenamingResult},
     shortcuts::object_shortcuts,
 };
 
-const ROW_HEIGHT: f32 = 18.0;
 const INDENT: f32 = 14.0;
 
 /// The objects of the scene as a tree.
@@ -23,6 +34,8 @@ const INDENT: f32 = 14.0;
 pub struct Hierarchy {
     collapsed: HashSet<ObjectId>,
     renaming: Option<Renaming<ObjectId>>,
+    /// Only objects with this in their name are shown.
+    search: String,
 }
 
 struct Row {
@@ -39,6 +52,19 @@ enum Action {
     SelectRange(ObjectId),
     StartRenaming(ObjectId),
     Create(ObjectTemplate, Option<ObjectId>),
+    CreateModel(AssetId, Option<ObjectId>),
+    CreateInstance(AssetId, Option<ObjectId>),
+    /// Lets an object play a clip.
+    AddClip(ObjectId, ClipReference),
+    SetController(ObjectId, AssetId),
+    /// From sprites that are shown one after another.
+    CreateAnimation(Vec<SpriteReference>),
+    CreatePrefab(ObjectId),
+    /// With the object that comes from it.
+    OpenPrefab(ObjectId),
+    ShowPrefab(ObjectId),
+    UnpackPrefab(ObjectId),
+    ClosePrefab,
     Copy,
     Paste,
     /// Concern all selected objects.
@@ -59,9 +85,19 @@ enum DropPosition {
 }
 
 impl EditorWindow for Hierarchy {
+    fn toolbar(&mut self, ui: &mut Ui, ctx: &mut EditorContext<'_>) {
+        theme::icon_menu(ui, icons::PLUS, "Create an object", |ui| {
+            if let Some(template) = object_menu(ui) {
+                ctx.scene_mut().create(template, None);
+            }
+        });
+        theme::search_field(ui, &mut self.search, "Search");
+    }
+
     fn ui(&mut self, ui: &mut Ui, ctx: &mut EditorContext<'_>) {
         let mut actions = Vec::new();
         let is_focused = ctx.is_focused();
+        let folder = ctx.project().map(|project| project.assets_folder());
         let scene = ctx.scene_mut();
         if is_focused && !ui.ctx().text_edit_focused() {
             object_shortcuts(ui, scene);
@@ -72,11 +108,23 @@ impl EditorWindow for Hierarchy {
             }
         }
 
-        ui.label(RichText::new(scene.name()).strong());
+        scene_row(ui, scene, &mut actions);
+        let search = self.search.to_lowercase();
         let mut rows = Vec::new();
         scene
             .scene()
             .visit_hierarchy(|object, depth, has_children| {
+                if !search.is_empty() {
+                    // A plain list of what was found.
+                    if object.name.to_lowercase().contains(&search) {
+                        rows.push(Row {
+                            id: object.id(),
+                            depth: 0,
+                            has_children: false,
+                        });
+                    }
+                    return true;
+                }
                 rows.push(Row {
                     id: object.id(),
                     depth,
@@ -105,8 +153,31 @@ impl EditorWindow for Hierarchy {
                 empty_area(ui, empty, &mut actions);
             });
 
+        let mut commands = Vec::new();
         for action in actions {
-            self.apply(ui, action, scene, &rows);
+            let command = match action {
+                Action::CreatePrefab(id) => {
+                    if let Some(folder) = &folder {
+                        create_prefab(scene, id, &folder.join(PREFABS_FOLDER));
+                    }
+                    None
+                }
+                Action::OpenPrefab(id) => prefab_file(scene, id).map(EditorCommand::OpenPrefab),
+                Action::ShowPrefab(id) => {
+                    let path = prefab_file(scene, id);
+                    scene.select_asset(path);
+                    None
+                }
+                Action::ClosePrefab => Some(EditorCommand::ClosePrefab),
+                action => {
+                    self.apply(ui, action, scene, &rows);
+                    None
+                }
+            };
+            commands.extend(command);
+        }
+        for command in commands {
+            ctx.send(command);
         }
     }
 }
@@ -134,6 +205,43 @@ impl Hierarchy {
                     self.renaming = Some(Renaming::new(id, object.name.clone()));
                 }
             }
+            Action::CreateModel(model, parent) => {
+                scene.create_model(model, parent);
+            }
+            Action::CreateInstance(prefab, parent) => {
+                scene.create_instance(prefab, parent);
+            }
+            Action::AddClip(id, clip) => {
+                if let Err(error) = scene.add_clip(id, clip) {
+                    log::error!("could not use the clip: {error}");
+                }
+                scene.select(Some(id));
+            }
+            Action::SetController(id, controller) => {
+                let edit = |animator: &mut Animator| {
+                    animator.controller = ControllerReference(controller);
+                };
+                if !scene.scene().has_component(id, ANIMATOR) {
+                    scene.add_component(id, ANIMATOR);
+                }
+                scene.scene_mut().edit_component(id, edit);
+                scene.select(Some(id));
+            }
+            Action::CreateAnimation(sprites) => {
+                let first = sprites
+                    .first()
+                    .and_then(|sprite| sprite.get(scene.assets()));
+                let name = first.map_or_else(|| "Sprite".to_owned(), |s| s.name.to_owned());
+                if let Err(error) = scene.create_sprite_animation(&name, &sprites) {
+                    log::error!("could not create the animation: {error}");
+                }
+            }
+            Action::UnpackPrefab(id) => scene.scene_mut().unpack_prefab(id),
+            // Applied by the window.
+            Action::CreatePrefab(_)
+            | Action::OpenPrefab(_)
+            | Action::ShowPrefab(_)
+            | Action::ClosePrefab => {}
             Action::Create(template, parent) => {
                 scene.create(template, parent);
                 if let Some(parent) = parent {
@@ -158,6 +266,15 @@ impl Hierarchy {
                 } else {
                     vec![object]
                 };
+                let is_fixed =
+                    |id: &ObjectId| scene.scene().is_prefab_part(*id) || scene.is_stage_object(*id);
+                if objects.iter().any(is_fixed) {
+                    log::warn!(
+                        "the prefab decides where its objects are; open it to move them, or \
+                         unpack the instance"
+                    );
+                    return;
+                }
                 move_objects(scene.scene_mut(), &objects, parent, index);
                 if let Some(parent) = parent {
                     self.collapsed.remove(&parent);
@@ -186,22 +303,49 @@ impl Hierarchy {
             Sense::click_and_drag(),
         );
         let is_selected = scene.is_selected(id);
-        if is_selected {
-            ui.painter().rect_filled(rect, 0.0, theme::HIGHLIGHT);
-        } else if response.hovered() {
-            ui.painter().rect_filled(rect, 0.0, theme::ROW_ALTERNATE);
-        }
+        theme::row_background(ui, rect, is_selected, response.hovered());
 
+        for level in 0..row.depth {
+            // Shows where the children of an object end.
+            let x = rect.left() + (level as f32 + 0.5) * INDENT;
+            let stroke = Stroke::new(1.0, theme::SECTION);
+            ui.painter().vline(x, rect.y_range(), stroke);
+        }
         let left = rect.left() + row.depth as f32 * INDENT;
         if row.has_children {
             let arrow = Rect::from_min_size(pos2(left, rect.top()), vec2(INDENT, ROW_HEIGHT));
-            self.arrow(ui, arrow, id);
+            let is_open = !self.collapsed.contains(&id);
+            if theme::fold_arrow(ui, arrow, Id::new(("hierarchy_arrow", id)), is_open)
+                && !self.collapsed.remove(&id)
+            {
+                self.collapsed.insert(id);
+            }
         }
-        let text_rect = rect.with_min_x(left + INDENT + 2.0);
+        let is_instance = scene.scene().prefab_of(id).is_some();
+        let is_missing = scene.scene().is_missing_prefab(id);
+        let prefab_color = if is_missing {
+            Some(theme::ERROR)
+        } else {
+            scene.scene().prefab_link(id).map(|_| kind::PREFAB)
+        };
+        let (icon, icon_color) = if is_instance || is_missing {
+            (icons::PREFAB, prefab_color.unwrap_or(kind::PREFAB))
+        } else {
+            object_icon(scene.scene(), id)
+        };
+        let opacity = if active { 1.0 } else { 0.45 };
+        let icon_center = pos2(left + INDENT + 2.0 + icons::SIZE / 2.0, rect.center().y);
+        let icon_color = icon_color.gamma_multiply(opacity);
+        theme::paint_icon(ui.painter(), icon_center, icon, icon_color);
+        let text_rect = rect.with_min_x(icon_center.x + icons::SIZE / 2.0 + 6.0);
         if self.renaming.as_ref().is_some_and(|r| r.item == id) {
             self.rename_field(ui, text_rect, scene);
         } else {
-            let color = if active {
+            let color = if let Some(color) = prefab_color.filter(|_| !is_selected) {
+                color.gamma_multiply(opacity)
+            } else if active && is_selected {
+                theme::TEXT_STRONG
+            } else if active {
                 theme::TEXT
             } else {
                 theme::TEXT_WEAK
@@ -234,27 +378,10 @@ impl Hierarchy {
         if response.double_clicked() {
             actions.push(Action::StartRenaming(id));
         }
-        response.context_menu(|ui| object_context_menu(ui, id, scene.can_paste(), actions));
+        response.context_menu(|ui| {
+            object_context_menu(ui, scene, id, actions);
+        });
         self.drag_and_drop(ui, scene, id, &name, &response, actions);
-    }
-
-    fn arrow(&mut self, ui: &Ui, rect: Rect, id: ObjectId) {
-        let response = ui.interact(rect, Id::new(("hierarchy_arrow", id)), Sense::click());
-        if response.clicked() && !self.collapsed.remove(&id) {
-            self.collapsed.insert(id);
-        }
-        let center = rect.center();
-        let points = if self.collapsed.contains(&id) {
-            [(-2.0, -4.0), (3.0, 0.0), (-2.0, 4.0)]
-        } else {
-            [(-4.0, -2.0), (4.0, -2.0), (0.0, 3.0)]
-        };
-        let points = points.map(|(x, y)| center + vec2(x, y)).to_vec();
-        ui.painter().add(Shape::convex_polygon(
-            points,
-            theme::TEXT_WEAK,
-            Stroke::NONE,
-        ));
     }
 
     fn rename_field(&mut self, ui: &mut Ui, rect: Rect, scene: &mut SceneEditor) {
@@ -297,11 +424,31 @@ impl Hierarchy {
                 pointer + vec2(12.0, 0.0),
                 egui::Align2::LEFT_CENTER,
                 title,
-                egui::FontId::proportional(12.0),
+                egui::FontId::proportional(theme::TEXT_SIZE),
                 theme::TEXT_STRONG,
             );
         }
 
+        if response.dnd_hover_payload::<DraggedModel>().is_some()
+            || response.dnd_hover_payload::<DraggedPrefab>().is_some()
+            || response.dnd_hover_payload::<DraggedClip>().is_some()
+            || response.dnd_hover_payload::<DraggedController>().is_some()
+        {
+            let stroke = Stroke::new(2.0, theme::SELECTION_OUTLINE);
+            let kind = egui::StrokeKind::Inside;
+            ui.painter()
+                .rect_stroke(response.rect, theme::CORNER, stroke, kind);
+            drop_objects(ui, response, Some(id), actions);
+            if let Some(clip) = released::<DraggedClip>(response) {
+                for clip in DraggedGroup::with(ui, clip.0, |group| &group.clips) {
+                    actions.push(Action::AddClip(id, clip));
+                }
+            }
+            if let Some(controller) = released::<DraggedController>(response) {
+                actions.push(Action::SetController(id, controller.0));
+            }
+            return;
+        }
         let Some(dragged) = response.dnd_hover_payload::<ObjectId>() else {
             return;
         };
@@ -325,9 +472,11 @@ impl Hierarchy {
         match position {
             DropPosition::Before => painter.hline(rect.x_range(), rect.top(), stroke),
             DropPosition::After => painter.hline(rect.x_range(), rect.bottom(), stroke),
-            DropPosition::Into => painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside),
+            DropPosition::Into => {
+                painter.rect_stroke(rect, theme::CORNER, stroke, egui::StrokeKind::Inside)
+            }
         };
-        if response.dnd_release_payload::<ObjectId>().is_some() {
+        if released::<ObjectId>(response).is_some() {
             let parent = scene.scene().parent(id);
             let siblings = scene.scene().siblings(parent);
             let index = siblings.iter().position(|sibling| *sibling == id);
@@ -343,6 +492,56 @@ impl Hierarchy {
             });
         }
     }
+}
+
+/// Where the menu puts new prefabs, below `Assets`.
+const PREFABS_FOLDER: &str = "Prefabs";
+
+/// Makes a prefab from an object. Reports problems in the log.
+pub fn create_prefab(scene: &mut SceneEditor, id: ObjectId, folder: &Path) {
+    if scene.is_stage_object(id) {
+        log::warn!("this object is the open prefab already");
+        return;
+    }
+    match scene.create_prefab(id, folder) {
+        Ok(path) => log::info!("created the prefab {}", path.display()),
+        Err(error) => log::error!("could not create the prefab: {error}"),
+    }
+}
+
+/// The file with the prefab that an object comes from.
+fn prefab_file(scene: &SceneEditor, id: ObjectId) -> Option<PathBuf> {
+    let link = scene.scene().prefab_link(id)?;
+    Some(scene.assets().prefab(link.prefab)?.path.clone())
+}
+
+/// The name of the scene, as the root of the objects.
+fn scene_row(ui: &mut Ui, scene: &SceneEditor, actions: &mut Vec<Action>) {
+    if let Some(waiting) = scene.waiting_scene() {
+        let title = format!("Back to {waiting}");
+        let row = theme::list_row(ui, icons::CHEVRON_LEFT, theme::TEXT, &title, 0, false);
+        if row.clicked() {
+            actions.push(Action::ClosePrefab);
+        }
+    }
+    let size = vec2(ui.available_width(), ROW_HEIGHT);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter()
+        .rect_filled(rect, theme::CORNER, theme::SECTION);
+    let mut row = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(theme::SPACE, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    if scene.is_prefab_open() {
+        theme::icon(&mut row, icons::PREFAB, kind::PREFAB);
+    } else {
+        theme::icon(&mut row, icons::SCENE, kind::NEUTRAL);
+    }
+    // A star for changes that are not saved, as in the title of the editor.
+    let mark = if scene.is_dirty() { "*" } else { "" };
+    let name = theme::title(format!("{}{mark}", scene.name()));
+    row.add(Label::new(name).selectable(false).truncate());
 }
 
 /// Moves objects to one place in the hierarchy, in their order.
@@ -367,12 +566,19 @@ fn empty_area(ui: &Ui, rect: Rect, actions: &mut Vec<Action>) {
     if response.clicked() {
         actions.push(Action::Select(None));
     }
-    if let Some(dragged) = response.dnd_release_payload::<ObjectId>() {
+    if let Some(dragged) = released::<ObjectId>(&response) {
         actions.push(Action::Move {
-            object: *dragged,
+            object: dragged,
             parent: None,
             index: None,
         });
+    }
+    drop_objects(ui, &response, None, actions);
+    if let Some(sprite) = released::<SpriteReference>(&response) {
+        let sprites = DraggedGroup::with(ui, sprite, |group| &group.sprites);
+        if sprites.len() > 1 {
+            actions.push(Action::CreateAnimation(sprites));
+        }
     }
     response.context_menu(|ui| {
         if let Some(template) = object_menu(ui) {
@@ -381,21 +587,56 @@ fn empty_area(ui: &Ui, rect: Rect, actions: &mut Vec<Action>) {
     });
 }
 
-fn object_context_menu(ui: &mut Ui, id: ObjectId, can_paste: bool, actions: &mut Vec<Action>) {
+/// Creates models and instances of prefabs that are dragged here from the Project window.
+fn drop_objects(ui: &Ui, response: &Response, parent: Option<ObjectId>, actions: &mut Vec<Action>) {
+    if let Some(model) = released::<DraggedModel>(response) {
+        let models = DraggedGroup::with(ui, model.0, |group| &group.models);
+        actions.extend(models.into_iter().map(|id| Action::CreateModel(id, parent)));
+    }
+    if let Some(prefab) = released::<DraggedPrefab>(response) {
+        let prefabs = DraggedGroup::with(ui, prefab.0, |group| &group.prefabs);
+        actions.extend(
+            prefabs
+                .into_iter()
+                .map(|id| Action::CreateInstance(id, parent)),
+        );
+    }
+}
+
+fn object_context_menu(ui: &mut Ui, scene: &SceneEditor, id: ObjectId, actions: &mut Vec<Action>) {
+    let can_paste = scene.can_paste();
     theme::style_menu(ui);
-    for (title, enabled, action) in [
-        ("Rename", true, Action::StartRenaming(id)),
-        ("Copy", true, Action::Copy),
-        ("Paste", can_paste, Action::Paste),
-        ("Duplicate", true, Action::Duplicate),
-        ("Delete", true, Action::Delete),
+    for (icon, title, enabled, action) in [
+        (icons::COPY, "Copy", true, Action::Copy),
+        (icons::PASTE, "Paste", can_paste, Action::Paste),
+        (icons::DUPLICATE, "Duplicate", true, Action::Duplicate),
+        (icons::RENAME, "Rename", true, Action::StartRenaming(id)),
+        (icons::TRASH, "Delete", true, Action::Delete),
     ] {
         ui.add_enabled_ui(enabled, |ui| {
-            if theme::menu_item(ui, title, false).clicked() {
+            if theme::menu_entry(ui, icon, theme::TEXT, title).clicked() {
                 actions.push(action);
                 ui.close();
             }
         });
+    }
+    ui.separator();
+    let is_instance = scene.scene().prefab_of(id).is_some();
+    let mut entry = |ui: &mut Ui, title, action| {
+        if theme::menu_entry(ui, icons::PREFAB, kind::PREFAB, title).clicked() {
+            actions.push(action);
+            ui.close();
+        }
+    };
+    if scene.scene().prefab_link(id).is_some() {
+        entry(ui, "Open Prefab", Action::OpenPrefab(id));
+        entry(ui, "Show Prefab File", Action::ShowPrefab(id));
+    }
+    if is_instance {
+        entry(ui, "Create Variant", Action::CreatePrefab(id));
+        entry(ui, "Unpack Prefab", Action::UnpackPrefab(id));
+    } else if !scene.is_stage_object(id) && !scene.scene().is_missing_prefab(id) {
+        entry(ui, "Create Prefab", Action::CreatePrefab(id));
     }
     ui.separator();
     if let Some(template) = object_menu(ui) {

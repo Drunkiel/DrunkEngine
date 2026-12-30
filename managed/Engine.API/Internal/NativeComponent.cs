@@ -61,6 +61,46 @@ public abstract class NativeComponent : Component
 
     protected void SetFont(int field, Font? value) => Set(field, value is null ? 0UL : value.Id);
 
+    protected Mesh? GetMesh(int field)
+    {
+        var id = Get<AssetPart>(field);
+        return id.Asset == 0 ? null : new Mesh(id);
+    }
+
+    protected void SetMesh(int field, Mesh? value) => Set(field, value?.Id ?? default);
+
+    protected Material? GetMaterial(int field)
+    {
+        var id = Get<AssetPart>(field);
+        return id.Asset == 0 ? null : new Material(id);
+    }
+
+    protected void SetMaterial(int field, Material? value) => Set(field, value?.Id ?? default);
+
+    protected Texture? GetTexture(int field)
+    {
+        ulong id = Get<ulong>(field);
+        return id == 0 ? null : new Texture(new AssetPart(id, 0));
+    }
+
+    protected void SetTexture(int field, Texture? value) => Set(field, value?.Id.Asset ?? 0UL);
+
+    protected AudioClip? GetAudioClip(int field)
+    {
+        ulong id = Get<ulong>(field);
+        return id == 0 ? null : new AudioClip(id);
+    }
+
+    protected void SetAudioClip(int field, AudioClip? value) => Set(field, value?.Id ?? 0UL);
+
+    protected RuntimeAnimatorController? GetController(int field)
+    {
+        ulong id = Get<ulong>(field);
+        return id == 0 ? null : new RuntimeAnimatorController(id);
+    }
+
+    protected void SetController(int field, RuntimeAnimatorController? value) => Set(field, value?.Id ?? 0UL);
+
     protected InputActionAsset? GetInputActions(int field)
     {
         ulong id = Get<ulong>(field);

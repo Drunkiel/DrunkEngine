@@ -12,6 +12,9 @@ pub(crate) struct Device {
     pub queue: vk::Queue,
     pub swapchain_loader: khr::swapchain::Device,
     pub max_texture_side: u32,
+    /// How much sharper textures can be that are seen from the side. 1 if the device does
+    /// not support it.
+    pub max_anisotropy: f32,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub instance: Rc<Instance>,
 }
@@ -31,6 +34,10 @@ impl Device {
             .map_or_else(|_| "unknown".into(), |name| name.to_string_lossy());
         log::info!("using GPU: {name}");
 
+        // SAFETY: the physical device was enumerated from this instance.
+        let supported = unsafe { instance.raw.get_physical_device_features(chosen.physical) };
+        let has_anisotropy = supported.sampler_anisotropy == vk::TRUE;
+        let features = vk::PhysicalDeviceFeatures::default().sampler_anisotropy(has_anisotropy);
         let priorities = [1.0];
         let queue_infos = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(chosen.queue_family)
@@ -38,8 +45,9 @@ impl Device {
         let extensions = [khr::swapchain::NAME.as_ptr()];
         let info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
-            .enabled_extension_names(&extensions);
-        // SAFETY: the queue family and extension were checked during selection,
+            .enabled_extension_names(&extensions)
+            .enabled_features(&features);
+        // SAFETY: the queue family, extension and features were checked during selection,
         // and the create info only points to data that outlives the call.
         let raw = unsafe { instance.raw.create_device(chosen.physical, &info, None) }
             .context("create the Vulkan device")?;
@@ -59,6 +67,11 @@ impl Device {
                     .get_physical_device_memory_properties(chosen.physical)
             },
             max_texture_side: chosen.properties.limits.max_image_dimension2_d,
+            max_anisotropy: if has_anisotropy {
+                chosen.properties.limits.max_sampler_anisotropy.min(8.0)
+            } else {
+                1.0
+            },
             instance,
         }))
     }

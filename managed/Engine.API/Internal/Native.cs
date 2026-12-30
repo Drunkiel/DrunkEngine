@@ -189,11 +189,32 @@ internal unsafe struct NativeFunctions
     public delegate* unmanaged<Vector3*, float, Vector3*, float, int, int, ColliderHit*, int> Cast;
     public delegate* unmanaged<Vector3*, Vector3*, float, int, int, int> CastAll;
     public delegate* unmanaged<Vector3*, Vector3*, Quaternion*, int, int, int> Overlap;
+    public delegate* unmanaged<Vector2*, void> GetGravity2D;
+    public delegate* unmanaged<Vector2*, void> SetGravity2D;
+    public delegate* unmanaged<void> SyncTransforms2D;
+    public delegate* unmanaged<CastArguments2D*, ColliderHit*, int> Cast2D;
+    public delegate* unmanaged<CastArguments2D*, int> CastAll2D;
 
     public delegate* unmanaged<ulong, ulong, int> GetSpriteName;
     public delegate* unmanaged<ulong, ulong, Vector2*, void> GetSpriteSize;
     public delegate* unmanaged<byte*, int, int, int> FindSprites;
     public delegate* unmanaged<byte*, int, ulong> FindFont;
+
+    public delegate* unmanaged<ulong, int, int, AssetPart*, int> GetMaterial;
+    public delegate* unmanaged<ulong, int, ulong, ulong, void> SetMaterial;
+    public delegate* unmanaged<ulong, int> GetMaterialCount;
+    public delegate* unmanaged<ulong, ulong, AssetPart*, void> DuplicateMaterial;
+    public delegate* unmanaged<ulong, ulong, int> GetMaterialName;
+    public delegate* unmanaged<ulong, ulong, int, float*, void> GetMaterialValue;
+    public delegate* unmanaged<ulong, ulong, int, float*, void> SetMaterialValue;
+    public delegate* unmanaged<ulong, ulong, int, AssetPart*, void> GetMaterialMap;
+    public delegate* unmanaged<ulong, ulong, int, ulong, ulong, void> SetMaterialMap;
+    public delegate* unmanaged<int, byte*, int, AssetPart*, int> FindAsset;
+    public delegate* unmanaged<int, ulong, ulong, int> GetAssetName;
+    public delegate* unmanaged<ulong, ulong, int*, void> GetTextureSize;
+    public delegate* unmanaged<ulong, ulong, Vector3*, int*, void> GetMeshInfo;
+    public delegate* unmanaged<ulong, ulong, ulong> CreateModel;
+    public delegate* unmanaged<ulong, ulong, ulong> CreatePrefab;
 
     public delegate* unmanaged<int> GetInputAssets;
     public delegate* unmanaged<int, int, void> SetActionEnabled;
@@ -205,6 +226,11 @@ internal unsafe struct NativeFunctions
     public delegate* unmanaged<int> GetPlayerInputs;
     public delegate* unmanaged<ulong, int> GetPlayerInput;
 
+    public delegate* unmanaged<ulong, int, int, int, float, float, int> ChangeState;
+    public delegate* unmanaged<ulong, int, int, int> HasState;
+    public delegate* unmanaged<ulong, int, int, AnimatorStateInfo*, void> GetStateInfo;
+    public delegate* unmanaged<int, ulong, int, float, float> AudioValue;
+    public delegate* unmanaged<byte*, int, int, int, float, float> MixerValue;
     public delegate* unmanaged<ulong, int> GetEventCalls;
     public delegate* unmanaged<ulong> GetSelected;
     public delegate* unmanaged<ulong, void> SetSelected;
@@ -215,6 +241,84 @@ internal unsafe struct NativeFunctions
 /// <summary>Identifies a sprite of the project. No sprite if the texture is 0.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal readonly record struct SpriteId(ulong Texture, ulong Sprite);
+
+/// <summary>What `GetMeshInfo` returns.</summary>
+internal readonly record struct MeshInfo(Vector3 Min, Vector3 Max, int Vertices, int Triangles, int Parts);
+
+/// <summary>Identifies an asset, or something in it: a mesh, a material or an image in a
+/// model. Nothing if the asset is 0.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal readonly record struct AssetPart(ulong Asset, ulong Part);
+
+/// <summary>Must match `find_asset` in engine_scripting/src/native.rs.</summary>
+internal enum AssetKind
+{
+    Material,
+    Model,
+    Texture,
+    Mesh,
+    Prefab,
+    Controller,
+    AudioClip,
+}
+
+/// <summary>Must match `MixerValue` in engine_audio/src/sources.rs.</summary>
+internal enum MixerValue
+{
+    Volume,
+    Mute,
+    LowPass,
+    HighPass,
+    Echo,
+    Reverb,
+}
+
+/// <summary>Must match `audio_value` in engine_scripting/src/native.rs.</summary>
+internal enum AudioValue
+{
+    Volume,
+    Pause,
+    Length,
+    Channels,
+    Frequency,
+}
+
+/// <summary>Must match `animator_change_state` in engine_scripting/src/native.rs.</summary>
+internal enum StateChange
+{
+    Play,
+    CrossFade,
+    FixedCrossFade,
+}
+
+/// <summary>Must match `material_value` in engine_scripting/src/native.rs.</summary>
+internal enum MaterialProperty
+{
+    Shader,
+    Surface,
+    AlphaCutoff,
+    DoubleSided,
+    Color,
+    Metallic,
+    Smoothness,
+    NormalStrength,
+    OcclusionStrength,
+    Emission,
+    EmissionIntensity,
+    Tiling,
+    Offset,
+}
+
+/// <summary>In the order of `MaterialData::maps` in engine_assets.</summary>
+internal enum MaterialMap
+{
+    Color,
+    Metallic,
+    Roughness,
+    Normal,
+    Occlusion,
+    Emission,
+}
 
 /// <summary>Calls into the engine with C# types.</summary>
 internal static unsafe class Native
@@ -482,6 +586,26 @@ internal static unsafe class Native
     internal static ColliderHit[] Overlap(Vector3* center, Vector3* size, Quaternion* rotation, int layers, bool includeTriggers) =>
         TakeHits(functions.Overlap(center, size, rotation, layers, includeTriggers ? 1 : 0));
 
+    internal static Vector2 GetGravity2D()
+    {
+        Vector2 gravity = default;
+        functions.GetGravity2D(&gravity);
+        return gravity;
+    }
+
+    internal static void SetGravity2D(Vector2 gravity) => functions.SetGravity2D(&gravity);
+    internal static void SyncTransforms2D() => functions.SyncTransforms2D();
+
+    internal static bool Cast2D(CastArguments2D arguments, out ColliderHit hit)
+    {
+        ColliderHit result = default;
+        bool found = functions.Cast2D(&arguments, &result) != 0;
+        hit = result;
+        return found;
+    }
+
+    internal static ColliderHit[] CastAll2D(CastArguments2D arguments) => TakeHits(functions.CastAll2D(&arguments));
+
     private static ColliderHit[] TakeHits(int count)
     {
         if (count <= 0)
@@ -526,6 +650,117 @@ internal static unsafe class Native
             functions.CopyResult((byte*)pointer);
         }
         return ids;
+    }
+
+    /// <summary>Null if there is no such asset.</summary>
+    internal static AssetPart? FindAsset(AssetKind kind, string path)
+    {
+        byte[] text = Encoding.UTF8.GetBytes(path);
+        AssetPart result;
+        fixed (byte* pointer = text)
+        {
+            return functions.FindAsset((int)kind, pointer, text.Length, &result) != 0 ? result : null;
+        }
+    }
+
+    internal static bool ChangeState(ulong id, int layer, int state, StateChange change, float a, float b) =>
+        functions.ChangeState(id, layer, state, (int)change, a, b) != 0;
+
+    internal static bool HasState(ulong id, int layer, int state) => functions.HasState(id, layer, state) != 0;
+
+    /// <summary>Zeros if there is no such state.</summary>
+    internal static AnimatorStateInfo GetStateInfo(ulong id, int layer, bool next)
+    {
+        AnimatorStateInfo result = default;
+        functions.GetStateInfo(id, layer, next ? 1 : 0, &result);
+        return result;
+    }
+
+    /// <summary>Changes the value if there is a new one.</summary>
+    internal static float Audio(AudioValue kind, ulong clip, float? value) =>
+        functions.AudioValue((int)kind, clip, value.HasValue ? 1 : 0, value ?? 0f);
+
+    /// <summary>Changes the value if there is a new one.</summary>
+    internal static float Mixer(string group, MixerValue kind, float? value)
+    {
+        byte[] text = Encoding.UTF8.GetBytes(group);
+        fixed (byte* pointer = text)
+        {
+            return functions.MixerValue(pointer, text.Length, (int)kind, value.HasValue ? 1 : 0, value ?? 0f);
+        }
+    }
+
+    internal static string GetAssetName(AssetKind kind, AssetPart id) =>
+        TakeText(functions.GetAssetName((int)kind, id.Asset, id.Part)) ?? "";
+
+    internal static (int Width, int Height) GetTextureSize(AssetPart id)
+    {
+        int* size = stackalloc int[2];
+        functions.GetTextureSize(id.Asset, id.Part, size);
+        return (size[0], size[1]);
+    }
+
+    /// <summary>Zeros if the mesh does not exist.</summary>
+    internal static MeshInfo GetMeshInfo(AssetPart id)
+    {
+        Vector3* corners = stackalloc Vector3[2];
+        int* counts = stackalloc int[3];
+        functions.GetMeshInfo(id.Asset, id.Part, corners, counts);
+        return new MeshInfo(corners[0], corners[1], counts[0], counts[1], counts[2]);
+    }
+
+    /// <summary>0 if the file cannot be read.</summary>
+    internal static ulong CreatePrefab(ulong prefab, ulong parent) => functions.CreatePrefab(prefab, parent);
+
+    internal static ulong CreateModel(ulong model, ulong parent) => functions.CreateModel(model, parent);
+
+    // Materials
+
+    internal static int GetMaterialCount(ulong id) => functions.GetMaterialCount(id);
+
+    /// <summary>Null if the mesh of the object has no such part.</summary>
+    internal static Material? GetMaterial(ulong id, int part, bool copy)
+    {
+        AssetPart material;
+        return functions.GetMaterial(id, part, copy ? 1 : 0, &material) != 0 ? new Material(material) : null;
+    }
+
+    internal static void SetMaterial(ulong id, int part, Material? material)
+    {
+        AssetPart value = material?.Id ?? default;
+        functions.SetMaterial(id, part, value.Asset, value.Part);
+    }
+
+    internal static AssetPart DuplicateMaterial(AssetPart id)
+    {
+        AssetPart copy = default;
+        functions.DuplicateMaterial(id.Asset, id.Part, &copy);
+        return copy;
+    }
+
+    internal static string GetMaterialName(AssetPart id) => TakeText(functions.GetMaterialName(id.Asset, id.Part)) ?? "";
+
+    internal static Color GetMaterialValue(AssetPart id, MaterialProperty property)
+    {
+        Color value = default;
+        functions.GetMaterialValue(id.Asset, id.Part, (int)property, (float*)&value);
+        return value;
+    }
+
+    internal static void SetMaterialValue(AssetPart id, MaterialProperty property, Color value) =>
+        functions.SetMaterialValue(id.Asset, id.Part, (int)property, (float*)&value);
+
+    internal static Texture? GetMaterialMap(AssetPart id, MaterialMap map)
+    {
+        AssetPart texture = default;
+        functions.GetMaterialMap(id.Asset, id.Part, (int)map, &texture);
+        return texture.Asset == 0 ? null : new Texture(texture);
+    }
+
+    internal static void SetMaterialMap(AssetPart id, MaterialMap map, Texture? texture)
+    {
+        AssetPart value = texture?.Id ?? default;
+        functions.SetMaterialMap(id.Asset, id.Part, (int)map, value.Asset, value.Part);
     }
 
     /// <summary>0 if there is no such font.</summary>
@@ -620,6 +855,8 @@ public struct Arguments
         int size = Unsafe.SizeOf<T>();
         MemoryMarshal.Write(Reserve(size), in value);
     }
+
+    public void Add(AudioClip? value) => Add(value?.Id ?? 0UL);
 
     public void Add(string? value)
     {

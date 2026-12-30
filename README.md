@@ -5,16 +5,18 @@ Rust, with games written in C# and Vulkan as the graphics API.
 
 ## Status
 
-The editor has dockable and detachable windows, styled after Unity 2022.3.
+The editor has dockable and detachable windows, arranged like those of Unity.
 Projects have settings and scenes. Scenes consist of objects with components, are
-edited in the Hierarchy, Inspector and Scene windows, and can be played. Objects
-are drawn with a colour and a directional light. Games are written in C#. Objects can
-fall, collide and be connected with joints. Images become sprites for 2D games and
-user interfaces, which react to mouse, keyboard and gamepads. There are no materials or imported models yet.
+edited in the Hierarchy, Inspector and Scene windows, and can be played. Models
+from other programs are drawn with materials, lights, shadows and a sky. Games are written in C#. Objects can
+fall, collide and be connected with joints. Images become sprites for 2D games, with
+2D physics, and user interfaces, which react to mouse, keyboard and gamepads. Animations
+change any value of objects.
 
 ## Running
 
-You need Rust 1.95 or newer, a Vulkan driver, and the .NET SDK (tested with 11). On Linux,
+You need Rust 1.95 or newer, a C compiler, a Vulkan driver, and the .NET SDK (tested with 11). On Linux,
+ALSA is needed for sounds (`alsa-lib` on Arch, `libasound2-dev` on Debian), and
 `libudev` is needed for gamepads (`systemd-libs` on Arch, `libudev-dev` on Debian).
 Without the .NET SDK the editor works, but cannot run scripts.
 
@@ -38,11 +40,13 @@ cargo clippy --workspace --all-targets
 
 | Crate | Purpose |
 |---|---|
-| `engine/engine_assets` | Images, sprites and fonts, and their import settings |
+| `engine/engine_assets` | Images, sprites, fonts, models and materials, and their import settings |
+| `engine/engine_audio` | Mixes sounds and sends them to the speakers |
 | `engine/engine_core` | Services shared by all modules: logging, frame statistics |
 | `engine/engine_input` | Devices, input actions, gamepads |
-| `engine/engine_scene` | Objects, components, scene files, meshes |
-| `engine/engine_physics` | Simulates bodies, colliders and joints |
+| `engine/engine_scene` | Objects, components, scene files, what to draw |
+| `engine/engine_physics` | Simulates bodies, colliders and joints, in 3D and 2D |
+| `engine/engine_animation` | Plays animation clips and animator controllers |
 | `engine/engine_scripting` | Compiles and runs C# scripts |
 | `managed` | The C# API and the C# side of `engine_scripting` |
 | `engine/engine_project` | Project files, assets and settings |
@@ -59,8 +63,8 @@ cargo clippy --workspace --all-targets
 |---|---|
 | Right button and drag, with W A S D Q E | Look around and fly in the Scene window; Shift is faster |
 | Middle button and drag, Alt + left button, wheel | Move, orbit, zoom |
-| Click with Ctrl, click with Shift | Add to the selection or remove from it; select a range in the Hierarchy |
-| Drag over empty space | Select with a rectangle in the Scene window |
+| Click with Ctrl, click with Shift | Add to the selection or remove from it; select a range in the Hierarchy or Project window |
+| Drag over empty space | Select with a rectangle in the Scene and Project windows |
 | F | Look at the selected objects |
 | Q, W, E, R | View, Move, Rotate, Scale |
 | Ctrl while dragging a handle | Move in steps |
@@ -74,6 +78,59 @@ Changes made while playing are undone when the game stops.
 
 With several objects selected, the Inspector changes all of them. It shows "—" for
 values that differ. "Duplicate as Grid" in the Edit menu fills a scene with copies.
+
+## Models and materials
+
+Put glTF, GLB, FBX, OBJ or STL files into the `Assets` folder and drag them into the Scene or
+Hierarchy window. Images next to a model or inside of it are found automatically. Click a
+model to change its scale, let it have colliders, or press "Extract Materials" to edit its
+materials. Prefer GLB when a program offers it, as it holds everything in one file.
+
+Create a material with + in the Project window, change it in the Inspector, and drag it on an
+object. A Sky gives light and reflections; choose an HDR panorama for it to look real. See
+[docs/architecture/0016-models-and-materials.md](docs/architecture/0016-models-and-materials.md).
+
+## Prefabs
+
+Drag an object from the Hierarchy into the Project window to make a prefab, and drag the file
+into the scene for more instances. Double-click the file to change it: all instances change,
+except for what is different in them. Save with Ctrl+S and press "Back to" to return.
+
+"Create Variant" in the menu of a prefab makes one that follows the first, with changes of its
+own. The Inspector lists what is different in an instance, to apply it to the prefab or to
+revert it. See [docs/architecture/0017-prefabs.md](docs/architecture/0017-prefabs.md).
+
+## Animations
+
+Select an object, open Window, Animation and press "Create Clip". The object gets an Animator.
+Press the red button, move the line of the time, and change the object in the Inspector or the
+Scene window: every change becomes a key. "Add Property" does the same without recording.
+
+- **Sprites**: select the images of a movement in the Project window and drag them into the scene
+  together.
+- **Models**: press the arrow on a model in the Project window and drag one of its animations on
+  the object. Animations from other files work if the bones have the same names.
+- **States**: Window, Animator shows the clips of an object as states. Right-click for new states
+  and transitions. Scripts set the parameters, for example `animator.SetFloat("Speed", 2f)`.
+
+See [docs/architecture/0018-animations.md](docs/architecture/0018-animations.md).
+
+## Sounds
+
+Put WAV, OGG, MP3 or FLAC files into the `Assets` folder. Click one to listen to it. GameObject,
+Audio Source plays one in the game. With "Spatial Blend" at 1 it comes from the place of the
+object. The Audio Listener, or the camera without one, is where it is heard.
+
+Window, Audio Mixer has groups with volume, Mute, Solo and effects. Choose the group of an Audio
+Source in its field "Output". Changes can be heard at once and are kept, also those made while the
+game runs. See
+[docs/architecture/0020-audio.md](docs/architecture/0020-audio.md).
+
+## Presets
+
+The button with sliders next to a component saves its values as a preset, or uses one. Turn on
+"Use for New" in a preset to give its values to new components of the project. Edit, Project
+Settings, Presets has all of them, and filters such as "Button" for the names of objects.
 
 ## Sprites and user interfaces
 

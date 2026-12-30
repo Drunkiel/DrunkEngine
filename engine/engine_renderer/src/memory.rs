@@ -1,8 +1,7 @@
 //! Buffers and images, each with memory of its own.
 //!
-//! Vulkan allows only a few thousand allocations. That is plenty for the user
-//! interface, the built-in meshes and hundreds of images, but loading models will need
-//! an allocator.
+//! Vulkan allows only a few thousand allocations. That is plenty for hundreds of images.
+//! Meshes share large buffers, see `meshes.rs`.
 
 use std::{rc::Rc, slice};
 
@@ -99,6 +98,84 @@ impl Drop for Buffer {
     }
 }
 
+/// A buffer in the memory of the GPU. The CPU cannot access it.
+pub(crate) struct DeviceBuffer {
+    pub raw: vk::Buffer,
+    memory: vk::DeviceMemory,
+    device: Rc<Device>,
+}
+
+impl DeviceBuffer {
+    pub fn new(
+        device: Rc<Device>,
+        usage: vk::BufferUsageFlags,
+        size: vk::DeviceSize,
+    ) -> Result<Self, RendererError> {
+        let info = vk::BufferCreateInfo::default()
+            .size(size.max(256))
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: the size is not zero.
+        let raw = unsafe { device.raw.create_buffer(&info, None) }.context("create a buffer")?;
+        let mut buffer = Self {
+            raw,
+            memory: vk::DeviceMemory::null(),
+            device,
+        };
+        let device = &buffer.device;
+        // SAFETY: the buffer was just created.
+        let requirements = unsafe { device.raw.get_buffer_memory_requirements(raw) };
+        buffer.memory = allocate(device, requirements, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        // SAFETY: the memory was allocated for this buffer.
+        unsafe { device.raw.bind_buffer_memory(raw, buffer.memory, 0) }
+            .context("bind buffer memory")?;
+        Ok(buffer)
+    }
+}
+
+impl Drop for DeviceBuffer {
+    fn drop(&mut self) {
+        // SAFETY: the renderer waits for the GPU before dropping its resources.
+        unsafe {
+            self.device.raw.destroy_buffer(self.raw, None);
+            self.device.raw.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// What an [`Image`] is like.
+#[derive(Clone, Copy)]
+pub(crate) struct ImageOptions {
+    pub extent: vk::Extent2D,
+    pub format: vk::Format,
+    pub samples: vk::SampleCountFlags,
+    pub usage: vk::ImageUsageFlags,
+    pub aspect: vk::ImageAspectFlags,
+    /// Another format for reading the image.
+    pub sampled_format: Option<vk::Format>,
+    pub levels: u32,
+    pub layers: u32,
+}
+
+impl ImageOptions {
+    /// An image with colors that shaders read.
+    pub fn sampled(size: [u32; 2], format: vk::Format) -> Self {
+        Self {
+            extent: vk::Extent2D {
+                width: size[0],
+                height: size[1],
+            },
+            format,
+            samples: vk::SampleCountFlags::TYPE_1,
+            usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            aspect: vk::ImageAspectFlags::COLOR,
+            sampled_format: None,
+            levels: 1,
+            layers: 1,
+        }
+    }
+}
+
 /// An image on the GPU with a view of all of it.
 pub(crate) struct Image {
     pub view: vk::ImageView,
@@ -110,15 +187,17 @@ pub(crate) struct Image {
 }
 
 impl Image {
-    pub fn new(
-        device: Rc<Device>,
-        extent: vk::Extent2D,
-        format: vk::Format,
-        samples: vk::SampleCountFlags,
-        usage: vk::ImageUsageFlags,
-        aspect: vk::ImageAspectFlags,
-        sampled_format: Option<vk::Format>,
-    ) -> Result<Self, RendererError> {
+    pub fn new(device: Rc<Device>, options: ImageOptions) -> Result<Self, RendererError> {
+        let ImageOptions {
+            extent,
+            format,
+            samples,
+            usage,
+            aspect,
+            sampled_format,
+            levels,
+            layers,
+        } = options;
         let flags = match sampled_format {
             Some(_) => vk::ImageCreateFlags::MUTABLE_FORMAT,
             None => vk::ImageCreateFlags::empty(),
@@ -128,8 +207,8 @@ impl Image {
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
             .extent(extent.into())
-            .mip_levels(1)
-            .array_layers(1)
+            .mip_levels(levels)
+            .array_layers(layers)
             .samples(samples)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
@@ -155,13 +234,17 @@ impl Image {
 
         let view_info = vk::ImageViewCreateInfo::default()
             .image(raw)
-            .view_type(vk::ImageViewType::TYPE_2D)
+            .view_type(if layers > 1 {
+                vk::ImageViewType::TYPE_2D_ARRAY
+            } else {
+                vk::ImageViewType::TYPE_2D
+            })
             .format(format)
             .subresource_range(
                 vk::ImageSubresourceRange::default()
                     .aspect_mask(aspect)
-                    .level_count(1)
-                    .layer_count(1),
+                    .level_count(levels)
+                    .layer_count(layers),
             );
         // SAFETY: the image has this format and is bound to memory.
         image.view = unsafe { device.raw.create_image_view(&view_info, None) }

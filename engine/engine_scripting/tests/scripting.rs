@@ -9,21 +9,34 @@ use std::{
     time::{Duration, Instant},
 };
 
+use engine_animation::{Animators, name_hash};
+use engine_audio::{Audio, SharedMixer};
 use engine_input::{ActionAsset, ActionKind, ActionMap, InputFrame, KeySet, key_number};
-use engine_physics::{Messages, Physics, PhysicsConfig, register_functions};
+use engine_physics::{
+    Messages, Physics, Physics2D, Physics2DConfig, PhysicsConfig, register_functions,
+};
 use engine_project::sections::{InputSettings, TimeSettings};
 use engine_scene::{
     ComponentRegistry, ObjectId, ObjectReference, Scene,
-    assets::{Assets, SpriteReference},
+    animation::{ANIMATOR, Animator},
+    assets::{Assets, ControllerReference, MeshReference, SpriteReference},
     bevy_ecs::component::Component,
     bevy_reflect::{Reflect, std_traits::ReflectDefault},
     components::{Time, Transform},
-    engine_assets::{AssetLibrary, BuiltinSprite},
+    engine_assets::{
+        AssetLibrary, BuiltinSprite,
+        animation::{
+            AnimationClip, ClipEvent, ClipReference, Condition, ControllerData, Motion, Parameter,
+            ParameterKind, Property, Transition, TransitionSource, TransitionTarget,
+        },
+        is_material, is_model, is_prefab,
+    },
     glam::{Vec2, vec2, vec3},
     input::{PLAYER_INPUT, PlayerInput},
     mesh::PrimitiveMesh,
     object_reference,
     physics::{BoxCollider, HingeJoint, RIGIDBODY},
+    physics_2d::{BoxCollider2D, COLLIDERS_2D},
     render::game_camera,
     templates::{ObjectTemplate, UiTemplate, default_scene},
     ui::{
@@ -135,11 +148,15 @@ impl Game {
         scripting.begin_frame(scene, &frame, &axes, &messages);
         for _ in 0..5 {
             scripting.fixed_update(scene);
-            let messages = Physics::step(scene.world_mut(), true);
+            let mut messages = Physics::step(scene.world_mut(), true);
+            messages.append(&mut Physics2D::step(scene.world_mut(), true));
             scripting.send_collisions(scene, &messages);
         }
         scripting.update(scene);
+        let output = Animators::update(scene.world_mut(), 0.1, 0.1);
+        scripting.send_animations(scene, &output);
         scripting.late_update(scene);
+        Audio::update(scene);
     }
 
     fn start(&mut self) {
@@ -147,8 +164,17 @@ impl Game {
         let config = PhysicsConfig::default();
         let delta = TimeSettings::default().fixed_timestep as f32;
         let listeners = self.scripting.listeners();
-        Physics::start(self.scene.world_mut(), config, delta, listeners);
+        Audio::start(
+            self.scene.world_mut(),
+            SharedMixer::default(),
+            1.0,
+            Default::default(),
+        );
+        Physics::start(self.scene.world_mut(), config, delta, listeners.clone());
+        let config = Physics2DConfig::default();
+        Physics2D::start(self.scene.world_mut(), config, delta, listeners);
         UiState::start(self.scene.world_mut());
+        Animators::start(&mut self.scene, self.scripting.defaults());
         let assets = self.scene.world().resource::<Assets>();
         self.scripting.input.start(read_input_actions(assets));
         self.scripting.start(1.0);
@@ -197,6 +223,8 @@ fn scripts_run_and_can_be_changed() {
     let project = Project::new();
     let mut registry = ComponentRegistry::with_engine_components();
     register_functions(&mut registry);
+    engine_animation::register_functions(&mut registry);
+    engine_audio::register_functions(&mut registry);
     registry
         .register::<Door>("tests.door", "Door")
         .unwrap()
@@ -224,8 +252,22 @@ fn scripts_run_and_can_be_changed() {
     project.write("Main.cs", include_str!("scripts/Main.cs"));
     project.write("Helper.cs", include_str!("scripts/Helper.cs"));
     project.write("PhysicsProbe.cs", include_str!("scripts/PhysicsProbe.cs"));
+    project.write(
+        "Physics2DProbe.cs",
+        include_str!("scripts/Physics2DProbe.cs"),
+    );
     project.write("UiProbe.cs", include_str!("scripts/UiProbe.cs"));
     project.write("InputProbe.cs", include_str!("scripts/InputProbe.cs"));
+    project.write("ModelProbe.cs", include_str!("scripts/ModelProbe.cs"));
+    project.write(
+        "AnimationProbe.cs",
+        include_str!("scripts/AnimationProbe.cs"),
+    );
+    project.write("AudioProbe.cs", include_str!("scripts/AudioProbe.cs"));
+    let sound = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test_projects/audio/sounds/Assets/Sounds/Coin.wav");
+    let coin = project.0.join("Assets/Coin.wav");
+    fs::copy(sound, &coin).unwrap();
     project.write("2 New-Script.cs", &script_template("2 New-Script"));
     fs::write(
         project.0.join("Assets/Controls.inputactions"),
@@ -234,6 +276,7 @@ fn scripts_run_and_can_be_changed() {
     .unwrap();
     let assets = Assets::new(AssetLibrary::open(project.0.join("Assets")));
     scripting.set_input_actions(read_input_actions(&assets));
+    let coin = assets.audio_at(&coin).unwrap().id;
     // Not the settings of a real game.
     scripting.set_application(&Application {
         company: "Engine Tests".to_owned(),
@@ -245,7 +288,12 @@ fn scripts_run_and_can_be_changed() {
     assert_eq!(
         names,
         [
+            "AnimationProbe",
+            "AudioProbe",
+            "Bell",
             "InputProbe",
+            "ModelProbe",
+            "Physics2DProbe",
             "PhysicsProbe",
             "Probe",
             "Tests.Helper",
@@ -288,9 +336,20 @@ fn scripts_run_and_can_be_changed() {
 
     let physics_probe = add_physics_probe(&mut scene, &mut scripting);
 
+    let physics_2d_probe = add_physics_2d_probe(&mut scene, &mut scripting);
+
     let ui_probe = add_ui_probe(&mut scene, &mut scripting, &project);
 
     let input_probe = add_input_probe(&mut scene, &mut scripting);
+
+    let model_probe = add_model_probe(&mut scene, &mut scripting);
+
+    let animation_probe = add_animation_probe(&mut scene, &mut scripting, &project);
+
+    let audio_probe = scene.create("Audio Probe", None);
+    scene.add_script(audio_probe, "AudioProbe");
+    let coin = Some(json!({ "asset": coin, "part": 0 }));
+    scripting.set_value(&mut scene, audio_probe, "AudioProbe", "clip", coin);
 
     let before = scene.snapshot();
     let mut game = Game {
@@ -327,7 +386,18 @@ fn scripts_run_and_can_be_changed() {
         }
         let results = game.value(physics_probe, "PhysicsProbe", "results");
         assert_eq!(results, json!("enter;trigger Ball;jump;exit;enter;"));
+        let results = game.value(physics_2d_probe, "Physics2DProbe", "results");
+        assert_eq!(results, json!("enter;trigger Coin;jump;exit;enter;"));
         assert_eq!(game.value(ui_probe, "UiProbe", "results"), json!("done"));
+        assert_eq!(game.value(model_probe, "ModelProbe", "results"), json!(""));
+        assert!(!game.value(model_probe, "ModelProbe", "shown").is_null());
+        let results = game.value(animation_probe, "AnimationProbe", "results");
+        assert_eq!(results, json!("step 3;high;Finished!;"));
+        let results = game.value(audio_probe, "AudioProbe", "results");
+        assert_eq!(results, json!("done"));
+        let info = game.scene.entity(animation_probe).unwrap();
+        let info = Animators::state_info(game.scene.world_mut(), info, 0, false).unwrap();
+        assert_eq!(info.name_hash, name_hash("Idle"));
         let stays = game.value(physics_probe, "PhysicsProbe", "stays");
         assert!((30..100).contains(&stays.as_i64().unwrap()), "{stays}");
 
@@ -443,11 +513,62 @@ fn add_physics_probe(scene: &mut Scene, scripting: &mut Scripting) -> ObjectId {
     probe
 }
 
+/// A sprite two meters above the ground, with a child that is a trigger.
+fn add_physics_2d_probe(scene: &mut Scene, scripting: &mut Scripting) -> ObjectId {
+    let mut create = |template: ObjectTemplate, position| {
+        let id = template.create(scene, None);
+        scene.edit_component(id, |t: &mut Transform| t.position = position);
+        id
+    };
+    let ground = create(ObjectTemplate::StaticSprite, vec3(300.0, -0.5, 0.0));
+    let probe = create(ObjectTemplate::DynamicSprite, vec3(300.0, 2.0, 4.0));
+    let coin = create(ObjectTemplate::DynamicSprite, vec3(303.0, 9.0, 0.0));
+    scene.edit_component(ground, |t: &mut Transform| t.scale.x = 20.0);
+    scene.set_layer(ground, 3);
+    scene.set_layer(coin, 6);
+    scene.set_name(coin, "Coin");
+    let zone = scene.create("Zone", Some(probe));
+    scene.edit_component(zone, |t: &mut Transform| t.position.y = 2.0);
+    scene.add_component(zone, COLLIDERS_2D[0]);
+    scene.edit_component(zone, |collider: &mut BoxCollider2D| {
+        collider.is_trigger = true;
+        collider.size.x = 8.0;
+    });
+
+    let class = scripting.class("Physics2DProbe").unwrap().clone();
+    // Nothing for the method with the wrong parameter.
+    assert_eq!(class.messages(), Messages::from_bits(0b1101 << 6));
+    let accepts = |field: usize, id| class.fields[field].accepts(scene, id);
+    assert!(accepts(0, probe) && !accepts(0, ground));
+    assert!(accepts(1, ground));
+    scene.add_script(probe, "Physics2DProbe");
+    for (field, value) in [
+        ("body", object_reference(probe)),
+        ("ground", object_reference(ground)),
+        ("mask", json!(1 << 3)),
+    ] {
+        scripting.set_value(scene, probe, "Physics2DProbe", field, Some(value));
+    }
+    probe
+}
+
 fn add_ui_probe(scene: &mut Scene, scripting: &mut Scripting, project: &Project) -> ObjectId {
     let folder = project.0.join("Assets");
     fs::create_dir_all(folder.join("Enemies")).unwrap();
     let slime = image::RgbaImage::new(8, 8);
     slime.save(folder.join("Enemies/Slime.png")).unwrap();
+    fs::create_dir_all(folder.join("Models")).unwrap();
+    let roof = "v 0 0 0\nv 0 0 1\nv 1 1 0\nv 1 1 1\nv 2 0 0\nv 2 0 1\n\
+                usemtl Wood\nf 1 2 4 3\nusemtl Tiles\nf 3 4 6 5\n";
+    fs::write(folder.join("Models/Roof.obj"), roof).unwrap();
+    let gold = r#"{"color": [1, 0.5, 0, 1], "metallic": 1, "smoothness": 0.75}"#;
+    fs::write(folder.join("Models/Gold.mat"), gold).unwrap();
+    let lamp = json!({ "format_version": 5, "objects": [
+        { "id": 1, "name": "Lamp", "scripts": [{ "class": "Bell" }] },
+        { "id": 2, "name": "Bulb", "parent": 1,
+            "components": { "engine.point_light": { "range": 7.0 } } },
+    ]});
+    fs::write(folder.join("Models/Lamp.prefab"), lamp.to_string()).unwrap();
     let assets = Assets::new(AssetLibrary::open(folder));
     scene.world_mut().insert_resource(assets);
 
@@ -471,6 +592,108 @@ fn add_ui_probe(scene: &mut Scene, scripting: &mut Scripting, project: &Project)
         ("image", object_reference(image)),
     ] {
         scripting.set_value(scene, probe, "UiProbe", field, Some(value));
+    }
+    probe
+}
+
+fn add_animation_probe(
+    scene: &mut Scene,
+    scripting: &mut Scripting,
+    project: &Project,
+) -> ObjectId {
+    fs::create_dir_all(project.0.join("Assets/Animations")).unwrap();
+    let mut clip = AnimationClip::default();
+    let height = Property::new("", "script:AnimationProbe", "height");
+    clip.curve_mut(&height).set(0.0, 0.0);
+    clip.curve_mut(&height).set(1.0, 10.0);
+    clip.events = vec![
+        ClipEvent {
+            time: 0.0,
+            function: "Step".to_owned(),
+            integer: 3,
+            ..Default::default()
+        },
+        ClipEvent {
+            time: 0.95,
+            function: "Finished".to_owned(),
+            text: "!".to_owned(),
+            ..Default::default()
+        },
+    ];
+    let mut assets = scene.world_mut().resource_mut::<Assets>();
+    let path = |name: &str| project.0.join("Assets/Animations").join(name);
+    let clip = assets.write_asset(&path("Wave.anim"), &clip).unwrap();
+    let mut data = ControllerData::default();
+    for (name, kind) in [
+        ("Wave", ParameterKind::Trigger),
+        ("Speed", ParameterKind::Float),
+    ] {
+        data.parameters.push(Parameter {
+            name: name.to_owned(),
+            kind,
+            default: 0.0,
+        });
+    }
+    let layer = &mut data.layers[0];
+    let idle = layer.add_state("Idle", Motion::None, [0.0; 2]);
+    let clip = ClipReference {
+        asset: clip,
+        clip: 0,
+    };
+    let wave = layer.add_state("Wave", Motion::Clip(clip), [0.0; 2]);
+    layer.transitions.push(Transition {
+        from: TransitionSource::State(idle),
+        to: TransitionTarget::State(wave),
+        conditions: vec![Condition {
+            parameter: "Wave".to_owned(),
+            ..Default::default()
+        }],
+        has_exit_time: false,
+        duration: 0.0,
+        ..Default::default()
+    });
+    let controller = assets.write_asset(&path("Hero.controller"), &data).unwrap();
+
+    let probe = scene.create("Animated", None);
+    scene.add_component(probe, ANIMATOR);
+    scene.edit_component(probe, |animator: &mut Animator| {
+        animator.controller = ControllerReference(controller);
+    });
+    scene.add_script(probe, "AnimationProbe");
+    let value = json!({ "asset": controller, "part": 0 });
+    scripting.set_value(scene, probe, "AnimationProbe", "controller", Some(value));
+    probe
+}
+
+fn add_model_probe(scene: &mut Scene, scripting: &mut Scripting) -> ObjectId {
+    let class = scripting.class("ModelProbe").unwrap();
+    let kinds: Vec<_> = class.fields.iter().map(|field| field.kind).collect();
+    assert_eq!(
+        kinds[..4],
+        [
+            FieldKind::Material,
+            FieldKind::Mesh,
+            FieldKind::Model,
+            FieldKind::Texture
+        ]
+    );
+    let assets = scene.world().resource::<Assets>();
+    let gold = assets.find("Models/Gold", is_material).unwrap();
+    let roof = assets.find("Models/Roof", is_model).unwrap();
+    let lamp = assets.find("Models/Lamp", is_prefab).unwrap();
+    let probe = scene.create("Models", None);
+    scene.add_script(probe, "ModelProbe");
+    let sphere = MeshReference::from(PrimitiveMesh::Sphere);
+    for (field, value) in [
+        ("gold", json!({ "asset": gold, "part": 0 })),
+        (
+            "mesh",
+            json!({ "asset": sphere.asset, "part": sphere.mesh }),
+        ),
+        ("model", json!({ "asset": roof, "part": 0 })),
+        ("lamp", json!({ "asset": lamp, "part": 0 })),
+    ] {
+        scripting.set_value(scene, probe, "ModelProbe", field, Some(value));
     }
     probe
 }

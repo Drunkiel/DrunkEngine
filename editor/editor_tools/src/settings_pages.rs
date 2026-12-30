@@ -2,49 +2,57 @@
 
 use std::ops::RangeInclusive;
 
-use egui::{
-    ComboBox, DragValue, Frame, Grid, Margin, RichText, Slider, TextEdit, Ui, emath::Numeric,
-};
+use egui::{ComboBox, DragValue, Grid, RichText, Slider, TextEdit, Ui, emath::Numeric};
 use engine_editor::{
-    EditorRegistrar, RegistryError, SettingsPage,
+    EditorRegistrar, RegistryError, SceneEditor, SettingsPage,
     engine_project::{
         Project,
         sections::{
-            AntiAliasing, AudioSettings, GraphicsSettings, InputAxis, InputSettings,
-            PhysicsSettings, PlayerSettings, SpeakerMode, TagsAndLayers, TimeSettings, WindowMode,
+            AntiAliasing, AudioSettings, GraphicsSettings, IgnoredLayers, InputAxis, InputSettings,
+            Physics2DSettings, PhysicsSettings, PlayerSettings, PresetSettings, ShadowDetail,
+            SpeakerMode, TagsAndLayers, TimeSettings, WindowMode,
         },
     },
     engine_scene::assets::DEFAULT_SORTING_LAYER,
-    theme::{self, property},
+    theme::{self, icons, property},
 };
 
+use crate::audio_mixer;
+use crate::preset_ui;
+
 pub fn register(registrar: &mut EditorRegistrar<'_>) -> Result<(), RegistryError> {
-    registrar.register_settings(SettingsPage::new("Player", player))?;
-    registrar.register_settings(SettingsPage::new("Time", time))?;
-    registrar.register_settings(SettingsPage::new("Graphics", graphics))?;
-    registrar.register_settings(SettingsPage::with_project("Physics", physics))?;
-    registrar.register_settings(SettingsPage::new("Input", input))?;
-    registrar.register_settings(SettingsPage::new("Audio", audio))?;
-    registrar.register_settings(SettingsPage::new("Tags and Layers", tags_and_layers))
+    registrar.register_settings(SettingsPage::new("Player", player).with_icon(icons::GAME))?;
+    registrar.register_settings(SettingsPage::new("Time", time).with_icon(icons::CLOCK))?;
+    registrar
+        .register_settings(SettingsPage::new("Graphics", graphics).with_icon(icons::GRAPHICS))?;
+    registrar
+        .register_settings(SettingsPage::with_project("Physics", physics).with_icon(icons::BODY))?;
+    registrar.register_settings(
+        SettingsPage::with_project("Physics 2D", physics_2d).with_icon(icons::COLLIDER),
+    )?;
+    registrar.register_settings(SettingsPage::new("Input", input).with_icon(icons::INPUT))?;
+    registrar.register_settings(SettingsPage::new("Audio", audio).with_icon(icons::SOUND))?;
+    let mixer = SettingsPage::with_scene("Audio Mixer", audio_mixer::page);
+    registrar.register_settings(mixer.with_icon(icons::SOUND))?;
+    registrar.register_settings(
+        SettingsPage::new("Tags and Layers", tags_and_layers).with_icon(icons::SCENE),
+    )?;
+    let presets =
+        |ui: &mut Ui, settings: &mut PresetSettings, _: &mut Project, scene: &SceneEditor| {
+            preset_ui::settings_page(ui, settings, scene);
+        };
+    registrar
+        .register_settings(SettingsPage::with_scene("Presets", presets).with_icon(icons::PRESET))
 }
 
 /// Shown on pages whose values nothing reads yet. Remove it from a page
 /// together with adding the system that uses the values.
 fn not_used_yet(ui: &mut Ui, system: &str) {
-    Frame::new()
-        .fill(theme::TOOLBAR)
-        .stroke((1.0, theme::BORDER))
-        .inner_margin(Margin::symmetric(6, 4))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_top(|ui| {
-                theme::log_level_icon(ui, log::Level::Info);
-                ui.label(format!(
-                    "The engine has no {system} yet. These values are saved with the project, \
-                     but have no effect."
-                ));
-            });
-        });
+    let text = format!(
+        "The engine has no {system} yet. These values are saved with the project, but have no \
+         effect."
+    );
+    theme::note(ui, icons::INSPECTOR, theme::ACCENT, &text);
     ui.add_space(6.0);
 }
 
@@ -113,6 +121,21 @@ fn graphics(ui: &mut Ui, graphics: &mut GraphicsSettings) {
     );
     note(ui, "0 means no limit");
     ui.add_space(6.0);
+    choice(
+        ui,
+        "Shadows",
+        &mut graphics.shadows,
+        &[
+            (ShadowDetail::Off, "Off"),
+            (ShadowDetail::Low, "Low (1024 pixels)"),
+            (ShadowDetail::Medium, "Medium (2048 pixels)"),
+            (ShadowDetail::High, "High (4096 pixels)"),
+        ],
+    );
+    let distance = &mut graphics.shadow_distance;
+    number(ui, "Shadow Distance", distance, 1.0..=10_000.0, 1.0);
+    note(ui, "In meters. Shadows are sharper with a shorter distance");
+    ui.add_space(6.0);
     note(ui, "Not used yet. Scenes are always drawn with 4x MSAA");
     choice(
         ui,
@@ -128,24 +151,36 @@ fn graphics(ui: &mut Ui, graphics: &mut GraphicsSettings) {
 }
 
 fn physics(ui: &mut Ui, physics: &mut PhysicsSettings, project: &mut Project) {
+    gravity(ui, &mut physics.gravity);
+    solver_iterations(ui, &mut physics.solver_iterations);
+    layer_collisions(ui, &mut physics.ignored_layers, project);
+}
+
+fn physics_2d(ui: &mut Ui, physics: &mut Physics2DSettings, project: &mut Project) {
+    gravity(ui, &mut physics.gravity);
+    solver_iterations(ui, &mut physics.solver_iterations);
+    layer_collisions(ui, &mut physics.ignored_layers, project);
+}
+
+fn gravity(ui: &mut Ui, gravity: &mut [f64]) {
     property(ui, "Gravity (m/s²)", |ui| {
-        for (axis, value) in ["X", "Y", "Z"].into_iter().zip(&mut physics.gravity) {
+        for (axis, value) in ["X", "Y", "Z"].into_iter().zip(gravity) {
             ui.label(axis);
             theme::number_field(ui, DragValue::new(value).speed(0.01), 64.0);
         }
     });
-    number(
-        ui,
-        "Solver Iterations",
-        &mut physics.solver_iterations,
-        1..=255,
-        0.1,
-    );
+}
+
+fn solver_iterations(ui: &mut Ui, iterations: &mut u32) {
+    number(ui, "Solver Iterations", iterations, 1..=255, 0.1);
     note(ui, "More are more exact, but take more time");
+}
+
+fn layer_collisions(ui: &mut Ui, ignored: &mut IgnoredLayers, project: &mut Project) {
     ui.add_space(8.0);
-    ui.strong("Layer Collision Matrix");
+    theme::group_title(ui, "Layer Collision Matrix");
     match project.settings.get::<TagsAndLayers>() {
-        Ok(layers) => layer_matrix(ui, physics, &layers.layers),
+        Ok(layers) => layer_matrix(ui, ignored, &layers.layers),
         Err(error) => {
             ui.label(RichText::new(error.to_string()).color(theme::ERROR));
         }
@@ -153,7 +188,7 @@ fn physics(ui: &mut Ui, physics: &mut PhysicsSettings, project: &mut Project) {
 }
 
 /// Which layers collide with each other. Shows only layers with a name.
-fn layer_matrix(ui: &mut Ui, physics: &mut PhysicsSettings, names: &[String]) {
+fn layer_matrix(ui: &mut Ui, ignored: &mut IgnoredLayers, names: &[String]) {
     let layers: Vec<_> = (0_u8..)
         .zip(names)
         .filter(|(_, name)| !name.is_empty())
@@ -170,13 +205,13 @@ fn layer_matrix(ui: &mut Ui, physics: &mut PhysicsSettings, names: &[String]) {
                 ui.label(format!("{layer}  {name}"));
                 // Every pair is shown once.
                 for (other, other_name) in &layers[..=row] {
-                    let mut collide = physics.layers_collide(*layer, *other);
-                    let checkbox = ui.checkbox(&mut collide, "");
+                    let mut collide = ignored.collide(*layer, *other);
+                    let checkbox = theme::checkbox(ui, &mut collide, "", false);
                     if checkbox
                         .on_hover_text(format!("{name} / {other_name}"))
                         .changed()
                     {
-                        physics.set_layers_collide(*layer, *other, collide);
+                        ignored.set_collide(*layer, *other, collide);
                     }
                 }
                 ui.end_row();
@@ -224,7 +259,6 @@ fn input(ui: &mut Ui, input: &mut InputSettings) {
 }
 
 fn audio(ui: &mut Ui, audio: &mut AudioSettings) {
-    not_used_yet(ui, "audio");
     property(ui, "Master Volume", |ui| {
         ui.add(Slider::new(&mut audio.master_volume, 0.0..=1.0));
     });
@@ -235,8 +269,8 @@ fn audio(ui: &mut Ui, audio: &mut AudioSettings) {
         &[
             (SpeakerMode::Mono, "Mono"),
             (SpeakerMode::Stereo, "Stereo"),
-            (SpeakerMode::Surround51, "Surround 5.1"),
-            (SpeakerMode::Surround71, "Surround 7.1"),
+            (SpeakerMode::Surround51, "Surround 5.1 (only in front)"),
+            (SpeakerMode::Surround71, "Surround 7.1 (only in front)"),
         ],
     );
     number(
@@ -249,11 +283,11 @@ fn audio(ui: &mut Ui, audio: &mut AudioSettings) {
 }
 
 fn tags_and_layers(ui: &mut Ui, settings: &mut TagsAndLayers) {
-    ui.strong("Tags");
+    theme::group_title(ui, "Tags");
     note(ui, "Not used yet. They are only saved with the project.");
     name_list(ui, "Tag", &mut settings.tags, usize::MAX, true);
     ui.add_space(8.0);
-    ui.strong("Layers");
+    theme::group_title(ui, "Layers");
     note(ui, "Every object has one of these, see the Inspector.");
     // Objects refer to layers by number, so removing one from the middle
     // would change the layer of others.
@@ -265,7 +299,7 @@ fn tags_and_layers(ui: &mut Ui, settings: &mut TagsAndLayers) {
         false,
     );
     ui.add_space(8.0);
-    ui.strong("Sorting Layers");
+    theme::group_title(ui, "Sorting Layers");
     note(
         ui,
         "Sprites in later layers are in front. Objects refer to layers by name, so after \
@@ -283,7 +317,7 @@ fn sorting_layers(ui: &mut Ui, layers: &mut Vec<String>) {
         let is_default = name == DEFAULT_SORTING_LAYER;
         property(ui, &format!("Sorting Layer {index}"), |ui| {
             ui.add_enabled_ui(!is_default, |ui| {
-                if ui.button("Remove").clicked() {
+                if theme::icon_button(ui, icons::TRASH, "Remove").clicked() {
                     removed = Some(index);
                 }
             });
@@ -320,7 +354,7 @@ fn name_list(ui: &mut Ui, label: &str, names: &mut Vec<String>, max: usize, remo
     for (index, name) in names.iter_mut().enumerate() {
         property(ui, &format!("{label} {index}"), |ui| {
             ui.add_enabled_ui(remove_any || index == last, |ui| {
-                if ui.button("Remove").clicked() {
+                if theme::icon_button(ui, icons::TRASH, "Remove").clicked() {
                     removed = Some(index);
                 }
             });
@@ -351,7 +385,7 @@ fn text(ui: &mut Ui, label: &str, value: &mut String) {
 
 fn checkbox(ui: &mut Ui, label: &str, value: &mut bool) {
     property(ui, label, |ui| {
-        ui.checkbox(value, "");
+        theme::checkbox(ui, value, "", false);
     });
 }
 

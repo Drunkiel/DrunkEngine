@@ -58,6 +58,15 @@ pub enum FieldKind {
     Object,
     Sprite,
     Font,
+    Material,
+    Mesh,
+    Texture,
+    Model,
+    Prefab,
+    /// A file with an animator controller.
+    Controller,
+    /// A file with a sound.
+    AudioClip,
     /// A file with input actions.
     InputActions,
     /// One of the actions in such a file.
