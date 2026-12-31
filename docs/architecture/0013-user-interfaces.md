@@ -15,7 +15,8 @@
   for the screen are shown with one unit per pixel, starting at the origin, as in
   Unity. Their size is that of the Game window.
 - Masks cut off triangles on the CPU. This works for masks that are turned or inside of
-  each other, and needs no extra draw calls. They are always rectangles.
+  each other, and needs no extra draw calls. For masks with other shapes, see
+  [0022](0022-ui-controls-and-text.md).
 - Sliders and toggles only change how other elements are placed: a slider sets the
   anchors of its parts, a toggle hides its checkmark.
 
@@ -49,9 +50,7 @@ Texts are placed again only when they change.
 
 ## Limits
 
-- There is no text field for the player, scroll view, dropdown or group of toggles yet.
+- There are no groups of toggles.
 - Objects in the world without a canvas do not receive pointer events.
-- Text has one font, size and colour. Languages that connect letters or are written from
-  right to left are not supported.
-- Masks with round corners are not possible.
+- Languages that connect letters or are written from right to left are not supported.
 - Buttons whose text is above their image need two draw calls each.

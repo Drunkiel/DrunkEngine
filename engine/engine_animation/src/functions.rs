@@ -2,12 +2,17 @@
 
 use bevy_ecs::{entity::Entity, world::World};
 use engine_scene::{
-    ComponentRegistry,
+    ComponentBuilder, ComponentRegistry, GameObject,
     animation::{ANIMATOR, Animator},
+    assets::Assets,
+    components::Transform,
+    engine_assets::animation::HumanBone,
+    glam::{Quat, Vec3},
 };
 
 use crate::{
-    Animators, StateInfo,
+    Animators, Ik, StateInfo,
+    ik::{IkGoals, LookWeights},
     instance::{Instance, name_hash},
 };
 
@@ -77,6 +82,157 @@ fn layer_index(layer: i32) -> usize {
     usize::try_from(layer).unwrap_or(usize::MAX)
 }
 
+type Builder<'a> = ComponentBuilder<'a, Animator>;
+
+/// Something about the Animator, or the default if it has no controller.
+fn get<R: Default>(world: &mut World, entity: Entity, read: impl FnOnce(&Instance) -> R) -> R {
+    Animators::with(world, entity, |_, instance| read(instance)).unwrap_or_default()
+}
+
+fn edit_goals(world: &mut World, entity: Entity, edit: impl FnOnce(&mut IkGoals)) {
+    Animators::with(world, entity, |_, instance| edit(&mut instance.goals));
+}
+
+fn register_root_motion(animator: Builder<'_>) -> Builder<'_> {
+    animator
+        .world_function("get_delta_position", [], |world: &mut World, e: Entity| {
+            let motion = get(world, e, |instance| instance.motion);
+            let scale = Transform::world_matrix(world, e)
+                .to_scale_rotation_translation()
+                .0;
+            Transform::world_rotation(world, e) * (motion.position * scale)
+        })
+        .world_function("get_delta_rotation", [], |world: &mut World, e: Entity| {
+            let motion = get(world, e, |instance| instance.motion);
+            let rotation = Transform::world_rotation(world, e);
+            (rotation * motion.rotation * rotation.inverse()).normalize()
+        })
+        .world_function("get_delta_time", [], |world: &mut World, e: Entity| {
+            get(world, e, |instance| instance.delta)
+        })
+        .world_function("get_has_root_motion", [], |world: &mut World, e: Entity| {
+            get(world, e, |instance| instance.has_motion)
+        })
+        .world_function(
+            "apply_builtin_root_motion",
+            [],
+            |world: &mut World, e: Entity| {
+                Animators::with(world, e, |_, instance| instance.wants_motion = true);
+            },
+        )
+}
+
+fn is_person(world: &World, entity: Entity) -> bool {
+    let avatar = world
+        .get::<Animator>(entity)
+        .map(|animator| animator.avatar.0);
+    let assets = world.get_resource::<Assets>();
+    avatar
+        .zip(assets)
+        .is_some_and(|(avatar, assets)| assets.avatar(avatar).is_some())
+}
+
+/// The bone with a number of `HumanBodyBones`.
+fn bone(world: &mut World, entity: Entity, bone: i32) -> Option<Entity> {
+    let bone = HumanBone::from_index(usize::try_from(bone).ok()?)?;
+    Ik::bone(world, entity, bone)
+}
+
+/// Goals are numbers of `AvatarIKGoal` and `AvatarIKHint`, which have the same order.
+fn register_ik(animator: Builder<'_>) -> Builder<'_> {
+    fn part<T>(list: &mut [T; 4], goal: i32) -> Option<&mut T> {
+        list.get_mut(usize::try_from(goal).ok()?)
+    }
+    macro_rules! goals {
+        ($animator:expr; $($name:literal $weight_name:literal $argument:literal
+            $list:ident: $type:ty;)*) => {
+            $animator$(
+                .world_function($name, ["goal", $argument],
+                    |world: &mut World, e: Entity, goal: i32, value: $type| {
+                        edit_goals(world, e, |goals| {
+                            if let Some(entry) = part(&mut goals.$list, goal) {
+                                entry.0 = value;
+                            }
+                        });
+                    })
+                .world_function($weight_name, ["goal", "value"],
+                    |world: &mut World, e: Entity, goal: i32, value: f32| {
+                        edit_goals(world, e, |goals| {
+                            if let Some(entry) = part(&mut goals.$list, goal) {
+                                entry.1 = value.clamp(0.0, 1.0);
+                            }
+                        });
+                    })
+            )*
+        };
+    }
+    let animator = goals! { animator;
+        "set_ik_goal_position" "set_ik_goal_position_weight" "goal_position" positions: Vec3;
+        "set_ik_goal_rotation" "set_ik_goal_rotation_weight" "goal_rotation" rotations: Quat;
+        "set_ik_hint" "set_ik_hint_weight" "hint_position" hints: Vec3;
+    };
+    animator
+        .world_function(
+            "set_look_at_position",
+            ["look_at_position"],
+            |world: &mut World, e: Entity, position: Vec3| {
+                edit_goals(world, e, |goals| goals.look_at = position);
+            },
+        )
+        .world_function(
+            "set_look_at_weights",
+            ["weight", "body_weight", "head_weight"],
+            |world: &mut World, e: Entity, all: f32, body: f32, head: f32| {
+                edit_goals(world, e, |goals| {
+                    let old = goals.look_weights;
+                    goals.look_weights = LookWeights {
+                        all,
+                        body,
+                        head,
+                        ..old
+                    };
+                });
+            },
+        )
+        .world_function(
+            "set_look_at_limits",
+            ["eyes_weight", "clamp_weight"],
+            |world: &mut World, e: Entity, eyes: f32, clamp: f32| {
+                edit_goals(world, e, |goals| {
+                    goals.look_weights.eyes = eyes;
+                    goals.look_weights.clamp = clamp;
+                });
+            },
+        )
+        .world_function(
+            "set_bone_rotation",
+            ["bone", "rotation"],
+            |world: &mut World, e: Entity, bone: i32, rotation: Quat| {
+                let bone = usize::try_from(bone).ok().and_then(HumanBone::from_index);
+                if let Some(bone) = bone {
+                    edit_goals(world, e, |goals| goals.bones.push((bone, rotation)));
+                }
+            },
+        )
+        .world_function("get_is_human", [], |world: &mut World, e: Entity| {
+            is_person(world, e)
+        })
+        .world_function(
+            "get_bone_object",
+            ["bone"],
+            |world: &mut World, e: Entity, index: i32| {
+                let bone = bone(world, e, index);
+                let object = bone.and_then(|bone| world.get::<GameObject>(bone));
+                object.map_or(0, |object| object.id().raw())
+            },
+        )
+        .world_function("get_human_scale", [], |world: &mut World, e: Entity| {
+            let avatar = world.get::<Animator>(e).map(|animator| animator.avatar.0);
+            let avatar = avatar.and_then(|a| world.get_resource::<Assets>()?.avatar(a));
+            avatar.map_or(1.0, |avatar| avatar.height)
+        })
+}
+
 /// Makes the functions of Animators known to scripts.
 pub fn register_functions(registry: &mut ComponentRegistry) {
     let Some(mut animator) = registry.extend::<Animator>(ANIMATOR) else {
@@ -112,7 +268,8 @@ pub fn register_functions(registry: &mut ComponentRegistry) {
         )*};
     }
     parameters!(String, i32);
-    animator
+    let animator = register_root_motion(animator);
+    register_ik(animator)
         .world_function("rebind", [], |world: &mut World, entity: Entity| {
             Animators::rebind(world, entity);
         })

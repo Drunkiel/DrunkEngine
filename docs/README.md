@@ -26,6 +26,9 @@
 | [architecture/0018-animations.md](architecture/0018-animations.md) | Decision: clips, controllers, playing and editing animations |
 | [architecture/0019-presets.md](architecture/0019-presets.md) | Decision: presets and the defaults of a project |
 | [architecture/0020-audio.md](architecture/0020-audio.md) | Decision: sounds |
+| [architecture/0021-building-games.md](architecture/0021-building-games.md) | Decision: finished games, packs, changing scenes, splash screen |
+| [architecture/0022-ui-controls-and-text.md](architecture/0022-ui-controls-and-text.md) | Decision: scroll views, input fields, dropdowns, styles of text, masks, sizes of screens |
+| [architecture/0023-humanoids-root-motion-ik.md](architecture/0023-humanoids-root-motion-ik.md) | Decision: animations for other skeletons, root motion, inverse kinematics, nested state machines |
 | [../test_projects/README.md](../test_projects/README.md) | Projects for testing features by hand |
 
 The public API is documented in the source. Build it with

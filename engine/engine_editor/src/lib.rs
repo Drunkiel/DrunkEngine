@@ -14,6 +14,7 @@
 //! current frame has been drawn.
 
 mod animation_session;
+mod building;
 mod context;
 mod editor;
 mod extension;
@@ -31,20 +32,24 @@ pub mod theme;
 mod window;
 
 pub use animation_session::{AnimationSession, sprite_value};
+pub use building::GameBuild;
 pub use context::{EditorCommand, EditorContext, EditorEvent};
 pub use editor::Editor;
 pub use extension::{EditorExtension, EditorRegistrar};
 pub use manager::{DetachedHost, WindowError, WindowManager};
 pub use object_icons::{component_icon, object_icon};
 pub use object_menu::object_menu;
-pub use registry::{RegistryError, WindowRegistry};
-pub use scene_editor::{PhysicsStats, PlayState, SceneEditor};
+pub use registry::WindowRegistry;
+pub use scene_editor::{PlayState, SceneEditor};
 pub use settings::{SettingsPage, SettingsRegistry};
 pub use window::{EditorWindow, HostId, Placement, WindowDescriptor, WindowInstanceId};
 
 /// Re-exported so that extensions can use exactly the versions the editor uses.
 pub use egui;
 pub use engine_animation;
+pub use engine_build;
+pub use engine_game;
+pub use engine_game::{GamePlugin, GameRegistrar, PhysicsStats, RegistryError};
 pub use engine_project;
 pub use engine_scene;
 pub use engine_scene::engine_assets;

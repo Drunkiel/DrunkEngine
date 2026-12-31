@@ -463,17 +463,23 @@ fn line_fragment(in: LineFragment) -> @location(0) vec4f {
 
 @group(1) @binding(0) var sprite_texture: texture_2d<f32>;
 @group(1) @binding(1) var sprite_sampler: sampler;
+// The image of a mask, or the same image again.
+@group(2) @binding(0) var mask_texture: texture_2d<f32>;
+@group(2) @binding(1) var mask_sampler: sampler;
 
 struct SpriteVertex {
     @location(0) position: vec3f,
     @location(1) uv: vec2f,
     @location(2) color: vec4f,
+    // Negative without a mask.
+    @location(3) mask_uv: vec2f,
 }
 
 struct SpriteFragment {
     @builtin(position) clip_position: vec4f,
     @location(0) uv: vec2f,
     @location(1) color: vec4f,
+    @location(2) mask_uv: vec2f,
 }
 
 @vertex
@@ -491,6 +497,7 @@ fn sprite(vertex: SpriteVertex, position: vec4f) -> SpriteFragment {
     var out: SpriteFragment;
     out.clip_position = position;
     out.uv = vertex.uv;
+    out.mask_uv = vertex.mask_uv;
     // Colors are multiplied by their alpha, like those of the textures. Otherwise the
     // colors of invisible pixels would show at the edges of sprites.
     out.color = vec4f(vertex.color.rgb * vertex.color.a, vertex.color.a);
@@ -499,7 +506,9 @@ fn sprite(vertex: SpriteVertex, position: vec4f) -> SpriteFragment {
 
 @fragment
 fn sprite_fragment(in: SpriteFragment) -> @location(0) vec4f {
-    return textureSample(sprite_texture, sprite_sampler, in.uv) * in.color;
+    let color = textureSample(sprite_texture, sprite_sampler, in.uv) * in.color;
+    let mask = textureSample(mask_texture, mask_sampler, in.mask_uv).a;
+    return color * select(mask, 1.0, in.mask_uv.x < -0.5);
 }
 
 // The picture is stored as sRGB, so that eight bits are enough for dark colors.

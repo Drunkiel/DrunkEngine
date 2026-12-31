@@ -62,6 +62,8 @@ internal static class ScriptAssembly
             writer.WriteEndArray();
             WriteRequirements(writer, type.Type);
             writer.WriteNumber("messages", type.CollisionMessages);
+            writer.WriteBoolean("animator_move", type.HasAnimatorMove);
+            writer.WriteBoolean("animator_ik", type.HasAnimatorIK);
             writer.WriteStartArray("methods");
             foreach ((MethodInfo method, string parameter) in type.EventMethods())
             {

@@ -4,8 +4,8 @@ use egui::{ComboBox, Id, Popup, ScrollArea, Ui, vec2};
 use engine_editor::{
     EditorCommand, EditorContext, EditorWindow, PlayState, SceneEditor, component_icon,
     engine_assets::{
-        animation::ClipReference, is_audio, is_clip, is_controller, is_image, is_input_actions,
-        is_material, is_model, is_prefab, is_preset,
+        animation::ClipReference, is_audio, is_clip, is_controller, is_font, is_image,
+        is_input_actions, is_material, is_model, is_prefab, is_preset,
     },
     engine_scene::{
         ComponentInfo, MAX_LAYER, ObjectId, ObjectReference, Scene,
@@ -22,7 +22,7 @@ use crate::{
     ANIMATION_ID, ANIMATOR_ID,
     animation_window::copy_button,
     audio_ui::AudioInspector,
-    event_ui, input_ui,
+    event_ui, font_ui, input_ui,
     material_ui::MaterialInspector,
     model_ui::{self, ModelInspector},
     prefab_ui::{self, InstanceInspector, Request},
@@ -77,6 +77,8 @@ impl EditorWindow for Inspector {
                 self.audio.show(ui, ctx, &path);
             } else if is_prefab(&path) {
                 prefab_ui::file(ui, ctx, &path);
+            } else if is_font(&path) {
+                font_ui::file(ui, ctx, &path);
             } else {
                 self.texture.show(ui, ctx, &path);
             }
@@ -309,6 +311,12 @@ fn references(
         {
             continue;
         }
+        let is_hidden = scene
+            .reflected(id, component)
+            .is_some_and(|value| !reflect_ui::is_shown(value.as_partial_reflect(), field.name));
+        if is_hidden && !mixed.contains(field.name) {
+            continue;
+        }
         let current = ObjectReference::read(&mut bytes.as_slice()).and_then(ObjectReference::get);
         let required = field.requires.and_then(|id| registry.get(id));
         let type_name = required.map_or("GameObject", ComponentInfo::type_name);
@@ -388,10 +396,12 @@ fn component_ui(
                 let assets = scene.assets().clone();
                 let sorting_layers = scene.sorting_layers().to_vec();
                 let mixer_groups = scene.mixer_groups();
+                let layers = scene.layers().to_vec();
                 let sources = Sources {
                     assets: &assets,
                     sorting_layers: &sorting_layers,
                     mixer_groups: &mixer_groups,
+                    layers: &layers,
                 };
                 scene.scene_mut().edit_reflected(*id, component, |value| {
                     let value = value.as_partial_reflect_mut();

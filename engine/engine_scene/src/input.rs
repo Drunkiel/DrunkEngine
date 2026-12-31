@@ -19,6 +19,9 @@ pub struct EventSystem {
     pub first_selected: ObjectReference,
     /// Whether keyboard and gamepad can move the selection, submit and cancel.
     pub send_navigation_events: bool,
+    /// Whether a direction selects something when nothing is selected. For menus; in other
+    /// parts of a game, the controls for moving would also select buttons.
+    pub select_automatically: bool,
     /// Its map `UI` decides which controls do that. Without one, those of the engine do.
     pub actions: InputActionsReference,
 }
@@ -28,6 +31,7 @@ impl Default for EventSystem {
         Self {
             first_selected: ObjectReference::default(),
             send_navigation_events: true,
+            select_automatically: false,
             actions: InputActionsReference::default(),
         }
     }

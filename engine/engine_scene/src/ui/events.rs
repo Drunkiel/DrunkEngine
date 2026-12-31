@@ -6,14 +6,28 @@
 //!
 //! Nothing of this is stored in components, so it is neither saved nor part of Undo.
 
+mod dropdown;
+mod editing;
+mod keyboard;
+mod scrolling;
+
 use std::collections::HashMap;
 
 use bevy_ecs::{entity::Entity, hierarchy::ChildOf, resource::Resource, world::World};
 use glam::{Vec2, Vec3, vec2};
 
+use self::{
+    dropdown::DropdownList,
+    editing::Editing,
+    keyboard::Keyboard,
+    scrolling::{Scroll, scroll_rect_above},
+};
+pub(crate) use editing::field_view;
+pub use editing::{EditKey, TextEvent};
+
 use super::{
-    Button, Canvas, Element, Image, Layout, NavigationMode, RenderMode, Selectable, Slider, Text,
-    Toggle, layout_canvas,
+    Button, Canvas, Dropdown, Element, Image, InputField, Layout, NavigationMode, RenderMode,
+    Scrollbar, Selectable, Slider, Text, Toggle, layout_canvas,
 };
 use crate::{
     ObjectId, Scene,
@@ -36,7 +50,13 @@ const NAVIGATION_THRESHOLD: f32 = 0.6;
 const NAVIGATION_DELAY: f64 = 0.5;
 const NAVIGATION_INTERVAL: f64 = 0.1;
 
-/// The part of a slider that a direction moves it by.
+/// Up, down, left and right, as in [`Selectable::explicit`].
+const DIRECTIONS: [Vec2; 4] = [Vec2::Y, Vec2::NEG_Y, Vec2::NEG_X, Vec2::X];
+
+/// How long a control has its pressed color after the submit key, in seconds.
+const SUBMIT_FLASH: f64 = 0.1;
+
+/// The part of a slider or scrollbar that a direction moves it by.
 const SLIDER_STEP: f32 = 0.1;
 
 /// A button of the mouse.
@@ -48,7 +68,7 @@ pub struct PointerButton {
 }
 
 /// What the player does in one frame.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct UiInput {
     /// In pixels from the bottom left corner. `None` if it is somewhere else.
     pub pointer: Option<Vec2>,
@@ -59,6 +79,12 @@ pub struct UiInput {
     pub direction: Vec2,
     pub submit: bool,
     pub cancel: bool,
+    /// Whether the player has used a gamepad last.
+    pub is_gamepad: bool,
+    /// The right stick of a gamepad, which moves the contents of scroll views.
+    pub scroll_stick: Vec2,
+    /// What is written with the keyboard.
+    pub text: Vec<TextEvent>,
     /// Seconds since the game started, and since the last frame. The time scale has no effect.
     pub time: f64,
     pub delta: f32,
@@ -85,8 +111,10 @@ pub enum UiMessageKind {
     Cancel = 12,
     /// A button was clicked, or submitted.
     Clicked = 13,
-    /// The player has changed a slider or toggle.
+    /// The player has changed a slider, toggle, scrollbar, dropdown or text.
     ValueChanged = 14,
+    /// The player has finished a text. The value is 1 if it was submitted.
+    EndEdit = 15,
 }
 
 /// Something that happened to an element. Must match `UiMessage` in `Native.cs`.
@@ -103,7 +131,7 @@ pub struct UiMessage {
     pub delta: [f32; 2],
     pub scroll: [f32; 2],
     pub click_count: i32,
-    /// Of a slider, or 0 and 1 for a toggle.
+    /// Of a slider or scrollbar, the number of an option, or 0 and 1 for a toggle.
     pub value: f32,
 }
 
@@ -117,6 +145,8 @@ struct Press {
     is_dragging: bool,
     /// From the pointer to the handle of a slider, from 0 to 1.
     offset: f32,
+    /// Whether it moves the contents of a scroll view.
+    is_scrolling: bool,
     time: f64,
     clicks: i32,
 }
@@ -127,6 +157,22 @@ struct Fade {
     color: Color,
     target: Color,
     remaining: f32,
+}
+
+/// Something in front of all other elements, to which the selection is confined.
+#[derive(Clone, Debug)]
+enum Popup {
+    Dropdown(DropdownList),
+    Keyboard(Keyboard),
+}
+
+impl Popup {
+    fn root(&self) -> ObjectId {
+        match self {
+            Self::Dropdown(list) => list.root,
+            Self::Keyboard(keyboard) => keyboard.root,
+        }
+    }
 }
 
 /// What the player is doing with the user interfaces of the running game.
@@ -144,6 +190,17 @@ pub struct UiState {
     next_move: f64,
     /// By the element that is colored.
     fades: HashMap<Entity, Fade>,
+    /// The control that was submitted last, and until when it is colored.
+    submitted: Option<(ObjectId, f64)>,
+    editing: Option<Editing>,
+    edit_request: Option<Option<ObjectId>>,
+    /// For the clipboard.
+    copied: Option<String>,
+    popup: Option<Popup>,
+    scrolls: HashMap<ObjectId, Scroll>,
+    /// An element that scroll views have to show.
+    reveal: Option<ObjectId>,
+    time: f64,
     messages: Vec<UiMessage>,
 }
 
@@ -199,13 +256,32 @@ impl UiState {
     }
 }
 
-/// The common part of a button, slider or toggle.
+/// The common part of controls.
 fn selectable(world: &World, entity: Entity) -> Option<Selectable> {
     let entity = world.get_entity(entity).ok()?;
     let button = entity.get::<Button>().map(Button::selectable);
     let slider = || entity.get::<Slider>().map(Slider::selectable);
     let toggle = || entity.get::<Toggle>().map(Toggle::selectable);
-    button.or_else(slider).or_else(toggle)
+    let scrollbar = || entity.get::<Scrollbar>().map(Scrollbar::selectable);
+    let field = || entity.get::<InputField>().map(InputField::selectable);
+    let dropdown = || entity.get::<Dropdown>().map(Dropdown::selectable);
+    let control = button.or_else(slider).or_else(toggle);
+    control.or_else(scrollbar).or_else(field).or_else(dropdown)
+}
+
+/// The settings for navigation of a control, for the editor.
+pub fn selectable_of(scene: &Scene, id: ObjectId) -> Option<Selectable> {
+    selectable(scene.world(), scene.entity(id)?)
+}
+
+/// Elements in front of all others.
+pub(crate) fn popups(scene: &Scene) -> Vec<Entity> {
+    let state = scene.world().get_resource::<UiState>();
+    let popup = state.and_then(|state| state.popup.as_ref());
+    popup
+        .and_then(|popup| scene.entity(popup.root()))
+        .into_iter()
+        .collect()
 }
 
 /// The image that a control colors, and the color, which is multiplied with that of the
@@ -259,7 +335,7 @@ impl PlacedCanvas {
             is_target
                 && ray.hit_quad(element.corners()).is_some_and(|distance| {
                     let point = ray.at(distance).extend(1.0);
-                    let planes = &self.layout.clips[element.clip];
+                    let planes = &self.layout.clips[element.clip].planes;
                     planes.iter().all(|plane| plane.dot(point) >= 0.0)
                 })
         })?;
@@ -324,7 +400,7 @@ fn with_parents(scene: &Scene, id: ObjectId) -> impl Iterator<Item = ObjectId> {
     std::iter::successors(Some(id), |id| scene.parent(*id))
 }
 
-/// The closest button, slider or toggle at or above an element.
+/// The closest control at or above an element.
 fn control_above(scene: &Scene, id: ObjectId) -> Option<ObjectId> {
     let is_control = |id: &ObjectId| {
         let entity = scene.entity(*id);
@@ -339,6 +415,19 @@ fn is_usable(scene: &Scene, id: ObjectId) -> bool {
         && entity
             .and_then(|entity| selectable(scene.world(), entity))
             .is_some_and(|selectable| selectable.interactable)
+}
+
+/// Where the selection goes from a control: up, down, left and right. `screen` is the size of
+/// the screen in pixels. For the editor.
+pub fn neighbors(scene: &mut Scene, control: ObjectId, screen: Vec2) -> [Option<ObjectId>; 4] {
+    let canvases = place_canvases(scene, None, None, screen);
+    let update = Update {
+        scene,
+        input: &UiInput::default(),
+        canvases,
+        state: &mut UiState::default(),
+    };
+    DIRECTIONS.map(|direction| update.next_control(control, direction))
 }
 
 /// Whether there are canvases, and whether any of them is in the world. Looking for them
@@ -360,14 +449,19 @@ pub fn update(
     camera: Option<ViewPoint>,
     screen: Vec2,
 ) -> Vec<UiMessage> {
-    let Some(mut state) = scene.world_mut().remove_resource::<UiState>() else {
+    if scene.world().get_resource::<UiState>().is_none() {
         return Vec::new();
-    };
+    }
+    // The state decides which elements are in front.
     let canvases = if find_canvases(scene.world_mut()).0 {
         place_canvases(scene, input.pointer, camera, screen)
     } else {
         Vec::new()
     };
+    let Some(mut state) = scene.world_mut().remove_resource::<UiState>() else {
+        return Vec::new();
+    };
+    state.time = input.time;
     let mut update = Update {
         scene,
         input,
@@ -376,8 +470,13 @@ pub fn update(
     };
     update.start();
     update.forget_missing();
+    update.check_editing();
     update.pointer();
-    update.navigation();
+    if !update.write() || update.input.is_gamepad {
+        update.navigation();
+    }
+    update.scrolling();
+    update.follow_caret();
     update.colors();
     let messages = std::mem::take(&mut state.messages);
     scene.world_mut().insert_resource(state);
@@ -402,8 +501,11 @@ impl Update<'_> {
         if std::mem::replace(&mut self.state.was_started, true) {
             return;
         }
-        let first = self.event_system().and_then(|e| e.first_selected.get());
-        self.state.select(first);
+        // A script may have selected something already.
+        if self.state.selected.is_none() {
+            let first = self.event_system().and_then(|e| e.first_selected.get());
+            self.state.select(first);
+        }
     }
 
     /// Objects may have been destroyed or deactivated.
@@ -418,6 +520,11 @@ impl Update<'_> {
             press.hit = press.hit.filter(is_there);
             press.control = press.control.filter(is_there);
         }
+        let popup = self.state.popup.as_ref();
+        if popup.is_some_and(|popup| !is_there(&popup.root())) {
+            // The control was hidden, or a script has removed the list.
+            self.close_popup();
+        }
     }
 
     // Pointer
@@ -426,6 +533,12 @@ impl Update<'_> {
         let world = self.scene.world();
         let hit = self.canvases.iter().find_map(|canvas| canvas.hit(world));
         let hit = hit.and_then(|entity| self.scene.id_of(entity));
+        // An open list is in the way of everything else.
+        let is_blocked = |id: &ObjectId| match &self.state.popup {
+            Some(Popup::Dropdown(list)) => !self.scene.is_within(*id, list.root),
+            _ => false,
+        };
+        let hit = hit.filter(|id| !is_blocked(id));
         let pointer = self.input.pointer.unwrap_or(self.state.pointer);
         let delta = pointer - std::mem::replace(&mut self.state.pointer, pointer);
         self.hover(hit);
@@ -489,6 +602,7 @@ impl Update<'_> {
             position,
             is_dragging: false,
             offset: 0.0,
+            is_scrolling: false,
             time,
             clicks,
         };
@@ -502,20 +616,47 @@ impl Update<'_> {
             return;
         }
         let control = control.filter(|control| is_usable(self.scene, *control));
+        let in_popup =
+            self.state.popup.as_ref().is_some_and(|popup| {
+                hit.is_some_and(|hit| self.scene.is_within(hit, popup.root()))
+            });
+        match &self.state.popup {
+            Some(Popup::Dropdown(_)) if !in_popup => {
+                self.close_popup();
+                return;
+            }
+            Some(_) if in_popup && control.is_none() => return,
+            _ => {}
+        }
+        let is_field = control.is_some_and(|id| self.field(id).is_some());
+        if !in_popup && self.state.edited().is_some() && self.state.edited() != control {
+            self.end_edit(false);
+        }
         self.state.select(control);
+        if let Some(control) = control.filter(|_| is_field) {
+            self.begin_edit(control, false);
+            self.point_caret(control, clicks, false);
+        }
         if let Some(control) = control
             && let Some((pointed, is_on_handle)) = self.pointed_value(control)
         {
             if is_on_handle {
-                let slider = self.scene.component::<Slider>(control);
-                let current = slider.map_or(0.0, Slider::normalized_value);
+                let current = self.normalized_value(control);
                 if let Some(press) = &mut self.state.presses[button] {
                     press.offset = current - pointed;
                 }
             } else {
-                self.set_slider(control, pointed);
+                self.set_value(control, pointed);
             }
         }
+    }
+
+    /// The value of a slider or scrollbar from 0 to 1.
+    fn normalized_value(&self, id: ObjectId) -> f32 {
+        let slider = self.scene.component::<Slider>(id);
+        let slider = slider.map(Slider::normalized_value);
+        let scrollbar = || self.scene.component::<Scrollbar>(id).map(|bar| bar.value);
+        slider.or_else(scrollbar).unwrap_or(0.0)
     }
 
     fn drag(&mut self, button: usize, delta: Vec2) {
@@ -530,11 +671,35 @@ impl Update<'_> {
             && is_usable(self.scene, control)
             && let Some((pointed, _)) = self.pointed_value(control)
         {
-            self.set_slider(control, pointed + press.offset);
+            self.set_value(control, pointed + press.offset);
+        }
+        let field = press.control.filter(|id| self.field(*id).is_some());
+        if button == 0 && field.is_some() && field == self.state.edited() {
+            // Not for the small movements of a click.
+            if let Some(field) = field
+                && self.state.pointer.distance(press.position) >= DRAG_THRESHOLD / 2.0
+            {
+                self.point_caret(field, 0, true);
+            }
         }
         let fill = pointer_message(button, &press);
         if !press.is_dragging && self.state.pointer.distance(press.position) >= DRAG_THRESHOLD {
             press.is_dragging = true;
+            let is_free = press.control.is_none_or(|id| {
+                self.field(id).is_none()
+                    && self.scene.component::<Slider>(id).is_none()
+                    && self.scene.component::<Scrollbar>(id).is_none()
+            });
+            let way = self.state.pointer - press.position;
+            if button == 0
+                && is_free
+                && let Some(hit) = press.hit
+                && self.grab_contents(hit, way)
+            {
+                press.is_scrolling = true;
+                // It was no click.
+                press.control = None;
+            }
             self.state.presses[button] = Some(press);
             if let Some(hit) = press.hit {
                 self.state.send(UiMessageKind::BeginDrag, hit, fill);
@@ -554,6 +719,9 @@ impl Update<'_> {
         let Some(press) = self.state.presses[button].take() else {
             return;
         };
+        if press.is_scrolling {
+            self.release_contents();
+        }
         let other = |id: Option<ObjectId>| id.map_or(0, ObjectId::raw);
         if let Some(pressed) = press.hit {
             self.state
@@ -590,6 +758,21 @@ impl Update<'_> {
         if !is_usable(self.scene, control) {
             return;
         }
+        match self.state.popup.clone() {
+            Some(Popup::Dropdown(list)) if self.scene.is_within(control, list.root) => {
+                self.choose_option(&list, control);
+                return;
+            }
+            Some(Popup::Keyboard(keyboard)) if self.scene.is_within(control, keyboard.root) => {
+                self.press_key(keyboard, control);
+                return;
+            }
+            _ => {}
+        }
+        if self.scene.component::<Dropdown>(control).is_some() {
+            self.open_dropdown(control);
+            return;
+        }
         if self.scene.component::<Button>(control).is_some() {
             self.state.send(UiMessageKind::Clicked, control, |_| {});
         }
@@ -603,8 +786,31 @@ impl Update<'_> {
         }
     }
 
-    /// `normalized` is from 0 to 1.
-    fn set_slider(&mut self, id: ObjectId, normalized: f32) {
+    /// Removes what is in front. The selection goes back to the control that has opened it.
+    fn close_popup(&mut self) {
+        let Some(popup) = self.state.popup.take() else {
+            return;
+        };
+        let root = popup.root();
+        if let Popup::Dropdown(list) = popup {
+            let is_there = self.scene.is_active_in_hierarchy(list.owner);
+            self.state.select(is_there.then_some(list.owner));
+        }
+        self.scene.remove(root);
+    }
+
+    /// Changes a slider or scrollbar. `normalized` is from 0 to 1.
+    fn set_value(&mut self, id: ObjectId, normalized: f32) {
+        if let Some(bar) = self.scene.component::<Scrollbar>(id) {
+            let value = bar.stepped(normalized);
+            if value != bar.value {
+                self.scene
+                    .edit_component(id, |bar: &mut Scrollbar| bar.value = value);
+                let fill = |message: &mut UiMessage| message.value = value;
+                self.state.send(UiMessageKind::ValueChanged, id, fill);
+            }
+            return;
+        }
         let Some(slider) = self.scene.component::<Slider>(id) else {
             return;
         };
@@ -618,14 +824,22 @@ impl Update<'_> {
         self.state.send(UiMessageKind::ValueChanged, id, fill);
     }
 
-    /// The value of a slider from 0 to 1 where the pointer is, and whether the pointer is on
+    /// The value of a slider or scrollbar from 0 to 1 where the pointer is, and whether the pointer is on
     /// the handle.
     fn pointed_value(&self, id: ObjectId) -> Option<(f32, bool)> {
-        let slider = self.scene.component::<Slider>(id)?;
         let world = self.scene.world();
         let find = |reference: crate::ObjectReference| self.scene.entity(reference.get()?);
-        let handle = find(slider.handle_rect);
-        let moved = handle.or_else(|| find(slider.fill_rect))?;
+        // The handle, what is moved, the direction, and the length of the handle.
+        let (handle, moved, direction, length) =
+            if let Some(slider) = self.scene.component::<Slider>(id) {
+                let handle = find(slider.handle_rect);
+                let moved = handle.or_else(|| find(slider.fill_rect))?;
+                (handle, moved, slider.direction, 0.0)
+            } else {
+                let bar = self.scene.component::<Scrollbar>(id)?;
+                let handle = find(bar.handle_rect)?;
+                (Some(handle), handle, bar.direction, bar.size)
+            };
         let area = world.get::<ChildOf>(moved)?.parent();
         let (canvas, area) = self.canvases.iter().find_map(|canvas| {
             let element = canvas.layout.get(area)?;
@@ -633,13 +847,17 @@ impl Update<'_> {
         })?;
         let size = area.size();
         let place = (canvas.local_pointer(area)? - area.min) / size.max(Vec2::splat(1e-3));
-        let mut value = if slider.direction.is_vertical() {
+        let mut value = if direction.is_vertical() {
             place.y
         } else {
             place.x
         };
-        if slider.direction.is_reversed() {
+        if direction.is_reversed() {
             value = 1.0 - value;
+        }
+        if length > 0.0 {
+            // The middle of the handle goes to the pointer.
+            value = (value - length / 2.0) / (1.0 - length).max(1e-3);
         }
         let is_on_handle = handle
             .and_then(|handle| canvas.layout.get(handle))
@@ -670,19 +888,68 @@ impl Update<'_> {
             };
             self.state.next_move = self.input.time + wait;
         }
+        if self.state.edited().is_some() && self.state.popup.is_none() {
+            // Without the keyboard on the screen, there is nothing else to do.
+            if self.input.submit || self.input.cancel {
+                self.end_edit(self.input.submit);
+            }
+            return;
+        }
+        if self.input.cancel && self.state.popup.is_some() {
+            if self.state.edited().is_some() {
+                self.end_edit(false);
+            } else {
+                self.close_popup();
+            }
+            return;
+        }
         let Some(selected) = self.state.selected else {
+            let events = self.event_system();
+            if is_due && events.is_some_and(|events| events.select_automatically) {
+                self.select_any();
+            }
             return;
         };
         if is_due {
             self.move_selection(selected, direction);
         }
         if self.input.submit {
+            self.state.submitted = Some((selected, self.input.time + SUBMIT_FLASH));
             self.state.send(UiMessageKind::Submit, selected, |_| {});
-            self.click(selected);
+            if self.field(selected).is_some() {
+                self.begin_edit(selected, self.input.is_gamepad);
+            } else {
+                self.click(selected);
+            }
         }
         if self.input.cancel {
             self.state.send(UiMessageKind::Cancel, selected, |_| {});
         }
+    }
+
+    /// Selects the first element of the settings, or the one at the top left.
+    fn select_any(&mut self) {
+        let first = self.event_system().and_then(|e| e.first_selected.get());
+        let first = first.filter(|id| is_usable(self.scene, *id));
+        let first = first.or_else(|| {
+            let world = self.scene.world();
+            self.canvases.iter().find_map(|canvas| {
+                let elements = canvas.layout.elements.iter();
+                let controls = elements.filter(|element| {
+                    selectable(world, element.entity)
+                        .is_some_and(|s| s.interactable && s.navigation != NavigationMode::None)
+                        && canvas.is_middle_visible(element)
+                });
+                let score = |element: &&Element| {
+                    let corner = element.corners()[3];
+                    corner.y - corner.x * 0.5
+                };
+                let best = controls.max_by(|a, b| score(a).total_cmp(&score(b)));
+                best.and_then(|element| self.scene.id_of(element.entity))
+            })
+        });
+        self.state.select(first);
+        self.state.reveal = first;
     }
 
     fn move_selection(&mut self, selected: ObjectId, direction: Vec2) {
@@ -707,22 +974,56 @@ impl Update<'_> {
                     SLIDER_STEP
                 };
                 let value = slider.normalized_value() + step * sign;
-                self.set_slider(selected, value);
+                self.set_value(selected, value);
+                return;
+            }
+        }
+        if let Some(bar) = self.scene.component::<Scrollbar>(selected)
+            && bar.interactable
+        {
+            let along = if bar.direction.is_vertical() {
+                direction.y
+            } else {
+                direction.x
+            };
+            if along != 0.0 {
+                let sign = if bar.direction.is_reversed() {
+                    -along
+                } else {
+                    along
+                };
+                let step = match bar.number_of_steps {
+                    steps @ 2.. => 1.0 / (steps - 1) as f32,
+                    _ => SLIDER_STEP,
+                };
+                self.set_value(selected, bar.value + step * sign);
                 return;
             }
         }
         if let Some(next) = self.next_control(selected, direction) {
             self.state.select(Some(next));
+            self.state.reveal = Some(next);
         }
     }
 
-    /// The control that is closest in a direction, on the same canvas.
+    /// The control that follows in a direction: the one that was chosen for it, or the closest
+    /// one. Canvases on the screen belong together.
     fn next_control(&self, selected: ObjectId, direction: Vec2) -> Option<ObjectId> {
         let world = self.scene.world();
         let entity = self.scene.entity(selected)?;
-        let mode = selectable(world, entity).map_or(NavigationMode::Automatic, |s| s.navigation);
-        let is_allowed = match mode {
+        let own = selectable(world, entity).unwrap_or_default();
+        let popup = self.state.popup.as_ref().map(Popup::root);
+        let is_allowed = match own.navigation {
             NavigationMode::Automatic => true,
+            NavigationMode::Explicit => {
+                let index = DIRECTIONS.iter().position(|way| *way == direction);
+                let chosen = index.and_then(|index| own.explicit[index].get());
+                let chosen = chosen.filter(|id| is_usable(self.scene, *id));
+                if chosen.is_some() && popup.is_none() {
+                    return chosen;
+                }
+                true
+            }
             NavigationMode::None => false,
             NavigationMode::Horizontal => direction.x != 0.0,
             NavigationMode::Vertical => direction.y != 0.0,
@@ -740,8 +1041,24 @@ impl Update<'_> {
         let start = from.matrix.transform_point3(edge.extend(0.0));
         let towards = from.matrix.transform_vector3(direction.extend(0.0));
         let towards = towards.normalize_or_zero();
+        let scroll = scroll_rect_above(self.scene, selected, [true; 2]);
+        let is_on_screen = |canvas: &PlacedCanvas| {
+            let canvas = canvas.layout.elements.first();
+            canvas
+                .and_then(|canvas| world.get::<Canvas>(canvas.entity))
+                .is_some_and(|canvas| canvas.render_mode == RenderMode::ScreenSpace)
+        };
+        let has_others = is_on_screen(canvas);
         let mut best: Option<(f32, Entity)> = None;
-        for element in &canvas.layout.elements {
+        // For the first one after the last one.
+        let mut farthest: Option<(f32, Entity)> = None;
+        let canvases = self
+            .canvases
+            .iter()
+            .filter(|other| std::ptr::eq(*other, canvas) || (has_others && is_on_screen(other)));
+        let elements =
+            canvases.flat_map(|canvas| canvas.layout.elements.iter().map(move |e| (canvas, e)));
+        for (canvas, element) in elements {
             if element.entity == entity {
                 continue;
             }
@@ -751,10 +1068,25 @@ impl Update<'_> {
             if !other.interactable || other.navigation == NavigationMode::None {
                 continue;
             }
+            if let Some(id) = self.scene.id_of(element.entity) {
+                if popup.is_some_and(|root| !self.scene.is_within(id, root)) {
+                    continue;
+                }
+                // Those of other scroll views cannot be seen there.
+                let is_hidden = !canvas.is_middle_visible(element);
+                if is_hidden && scroll_rect_above(self.scene, id, [true; 2]) != scroll {
+                    continue;
+                }
+            }
             let center = (element.min + element.max) / 2.0;
             let way = element.matrix.transform_point3(center.extend(0.0)) - start;
             let along = way.dot(towards);
             if along <= 1e-3 {
+                let aside = (way - towards * along).length();
+                let score = -along - 3.0 * aside;
+                if farthest.is_none_or(|(other, _)| score > other) {
+                    farthest = Some((score, element.entity));
+                }
                 continue;
             }
             // Close ones and those straight ahead are better.
@@ -763,6 +1095,7 @@ impl Update<'_> {
                 best = Some((score, element.entity));
             }
         }
+        let best = best.or(farthest.filter(|_| own.wrap_around));
         self.scene.id_of(best?.1)
     }
 
@@ -774,6 +1107,9 @@ impl Update<'_> {
         let pressed = self.state.presses[0].and_then(|press| press.control);
         let hovered = self.state.hovered.first();
         let hovered = hovered.and_then(|id| control_above(self.scene, *id));
+        let time = self.input.time;
+        let submitted = self.state.submitted.filter(|(_, until)| time < *until);
+        let submitted = submitted.map(|(id, _)| id);
         for element in self.canvases.iter().flat_map(|c| &c.layout.elements) {
             let Some(selectable) = selectable(world, element.entity) else {
                 continue;
@@ -781,7 +1117,7 @@ impl Update<'_> {
             let id = self.scene.id_of(element.entity);
             let target = if !selectable.interactable {
                 selectable.disabled_color
-            } else if id.is_some() && id == pressed && id == hovered {
+            } else if id.is_some() && (id == submitted || (id == pressed && id == hovered)) {
                 selectable.pressed_color
             } else if id.is_some() && id == self.state.selected {
                 selectable.selected_color
@@ -856,15 +1192,15 @@ mod tests {
         ui::RectTransform,
     };
 
-    const SCREEN: Vec2 = vec2(800.0, 600.0);
+    pub const SCREEN: Vec2 = vec2(800.0, 600.0);
 
-    struct Test {
-        scene: Scene,
-        input: UiInput,
+    pub struct Test {
+        pub scene: Scene,
+        pub input: UiInput,
     }
 
     impl Test {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let registry = Arc::new(ComponentRegistry::with_engine_components());
             let mut scene = Scene::new(registry);
             ObjectTemplate::Camera.create(&mut scene, None);
@@ -879,7 +1215,7 @@ mod tests {
         }
 
         /// `x` and `y` are relative to the center of the screen.
-        fn add(&mut self, template: UiTemplate, x: f32, y: f32) -> ObjectId {
+        pub fn add(&mut self, template: UiTemplate, x: f32, y: f32) -> ObjectId {
             let id = ObjectTemplate::Ui(template).create(&mut self.scene, None);
             self.scene.edit_component(id, |rect: &mut RectTransform| {
                 rect.anchored_position = vec2(x, y);
@@ -887,30 +1223,32 @@ mod tests {
             id
         }
 
-        fn frame(&mut self) -> Vec<(UiMessageKind, ObjectId)> {
+        pub fn frame(&mut self) -> Vec<(UiMessageKind, ObjectId)> {
             self.input.time += f64::from(self.input.delta);
             let camera = game_camera(&self.scene, SCREEN).map(|(_, from)| from);
             let messages = update(&mut self.scene, &self.input, camera, SCREEN);
             // The input was only for this frame.
             self.input.buttons = Default::default();
             self.input.submit = false;
+            self.input.cancel = false;
+            self.input.text.clear();
             messages
                 .iter()
                 .map(|message| (message.kind, ObjectId::from_raw(message.target)))
                 .collect()
         }
 
-        fn point(&mut self, x: f32, y: f32) -> Vec<(UiMessageKind, ObjectId)> {
+        pub fn point(&mut self, x: f32, y: f32) -> Vec<(UiMessageKind, ObjectId)> {
             self.input.pointer = Some(SCREEN / 2.0 + vec2(x, y));
             self.frame()
         }
 
-        fn press(&mut self) -> Vec<(UiMessageKind, ObjectId)> {
+        pub fn press(&mut self) -> Vec<(UiMessageKind, ObjectId)> {
             self.input.buttons[0].pressed = true;
             self.frame()
         }
 
-        fn release(&mut self) -> Vec<(UiMessageKind, ObjectId)> {
+        pub fn release(&mut self) -> Vec<(UiMessageKind, ObjectId)> {
             self.input.buttons[0].released = true;
             self.frame()
         }
@@ -971,8 +1309,12 @@ mod tests {
     }
 
     impl Test {
-        fn state(&self) -> &UiState {
+        pub fn state(&self) -> &UiState {
             self.scene.world().resource::<UiState>()
+        }
+
+        pub fn state_mut(&mut self) -> bevy_ecs::change_detection::Mut<'_, UiState> {
+            self.scene.world_mut().resource_mut::<UiState>()
         }
     }
 
@@ -1063,6 +1405,62 @@ mod tests {
         assert_eq!(go(0.0, -1.0), bottom);
         test.input.submit = true;
         assert_eq!(test.frame(), [(Submit, bottom), (Clicked, bottom)]);
+    }
+
+    #[test]
+    fn chosen_ways_and_wrapping_are_used() {
+        let mut test = Test::new();
+        let places = [(0.0, 100.0), (0.0, 0.0), (0.0, -100.0)];
+        let [top, middle, bottom] = places.map(|(x, y)| test.add(UiTemplate::Button, x, y));
+        test.scene.edit_component(top, |button: &mut Button| {
+            button.navigation = NavigationMode::Explicit;
+            button.select_on_down = ObjectReference::new(Some(bottom));
+        });
+        test.scene
+            .edit_component(bottom, |button: &mut Button| button.wrap_around = true);
+        // A second canvas on the screen.
+        let canvas = ObjectTemplate::Ui(UiTemplate::Canvas).create(&mut test.scene, None);
+        let other = test.add(UiTemplate::Button, 250.0, 0.0);
+        test.scene.move_to(other, Some(canvas), None);
+        let go = |test: &mut Test, from, x, y| {
+            test.state_mut().select(Some(from));
+            test.input.direction = Vec2::ZERO;
+            test.frame();
+            test.input.direction = vec2(x, y);
+            test.frame();
+            test.state().selected().unwrap()
+        };
+        assert_eq!(go(&mut test, top, 0.0, -1.0), bottom);
+        assert_eq!(go(&mut test, bottom, 0.0, -1.0), top);
+        assert_eq!(go(&mut test, bottom, 0.0, 1.0), middle);
+        assert_eq!(go(&mut test, middle, 1.0, 0.0), other);
+        assert_eq!(go(&mut test, top, 0.0, 1.0), top);
+
+        // Without a selection, a direction finds one only if that is wanted.
+        test.state_mut().select(None);
+        test.input.direction = Vec2::ZERO;
+        test.frame();
+        test.input.direction = vec2(0.0, 1.0);
+        test.frame();
+        assert_eq!(test.state().selected(), None);
+        let events = test.scene.descendants(None).into_iter();
+        for id in events {
+            test.scene.edit_component(id, |events: &mut EventSystem| {
+                events.select_automatically = true;
+            });
+        }
+        test.input.direction = Vec2::ZERO;
+        test.frame();
+        test.input.direction = vec2(0.0, 1.0);
+        test.frame();
+        // The canvas in front comes first.
+        assert_eq!(test.state().selected(), Some(other));
+        test.scene.set_active(other, false);
+        test.input.direction = Vec2::ZERO;
+        test.frame();
+        test.input.direction = vec2(0.0, 1.0);
+        test.frame();
+        assert_eq!(test.state().selected(), Some(top));
     }
 
     #[test]

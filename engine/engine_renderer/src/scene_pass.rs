@@ -10,6 +10,7 @@ use engine_scene::{
     engine_assets::SurfaceMode,
     glam::{Vec4, Vec4Swizzles, uvec4, vec4},
     render::{Frustum, LightKind, MeshInstance, RenderView, SceneContents},
+    sprites::SpriteTexture,
 };
 
 use crate::{
@@ -130,7 +131,8 @@ impl ScenePass {
         };
         pass.layouts.view = create_layout(&[pass.view_layout])?;
         pass.layouts.materials = create_layout(&[pass.view_layout, pass.materials.layout()])?;
-        pass.layouts.sprites = create_layout(&[pass.view_layout, pass.sprite_textures.layout()])?;
+        let texture = pass.sprite_textures.layout();
+        pass.layouts.sprites = create_layout(&[pass.view_layout, texture, texture])?;
         pass.pipelines = Pipelines::new(
             device,
             &pass.layouts,
@@ -409,7 +411,7 @@ impl ScenePass {
             let indices = viewport.sprite_indices.raw;
             device.cmd_bind_index_buffer(commands, indices, 0, vk::IndexType::UINT32);
             for draw in draws {
-                let sets = [viewport.view_set, draw.texture];
+                let sets = [viewport.view_set, draw.texture, draw.mask];
                 device.cmd_bind_descriptor_sets(
                     commands,
                     point,
@@ -475,9 +477,11 @@ struct Draw {
 /// changes take the most time: pipeline, images, mesh and part of the mesh.
 type DrawKey = (usize, usize, u32, u32);
 
-/// Triangles of sprites with the same texture.
+/// Triangles of sprites with the same textures.
 struct SpriteDraw {
     texture: vk::DescriptorSet,
+    /// The texture itself if there is no mask.
+    mask: vk::DescriptorSet,
     is_overlay: bool,
     first_index: u32,
     index_count: u32,
@@ -728,10 +732,15 @@ impl Viewport {
         self.sprite_objects = sprites.objects;
         self.sprite_draws.clear();
         for batch in &sprites.batches {
+            let mut get = |texture| pass.sprite_textures.get(texture, &mut pass.uploads);
+            let texture = get(&batch.texture)?;
+            let mask = match &batch.mask {
+                Some(mask) => get(&SpriteTexture::Image(mask.clone()))?,
+                None => texture,
+            };
             self.sprite_draws.push(SpriteDraw {
-                texture: pass
-                    .sprite_textures
-                    .get(&batch.texture, &mut pass.uploads)?,
+                texture,
+                mask,
                 is_overlay: batch.is_overlay,
                 first_index: batch.first_index,
                 index_count: batch.index_count,

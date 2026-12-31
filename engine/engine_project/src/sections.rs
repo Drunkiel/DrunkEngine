@@ -1,8 +1,7 @@
 //! Settings of the engine itself.
 //!
-//! Time and input are used while the game is playing. The other systems do not exist
-//! yet. The values are stored so that
-//! projects have them when the systems are added; until then nothing reads them.
+//! They are used while the game is playing, except for anti-aliasing and tags, which nothing
+//! reads yet.
 
 use std::collections::BTreeMap;
 
@@ -304,6 +303,148 @@ impl Default for TagsAndLayers {
 
 impl SettingsSection for TagsAndLayers {
     const ID: &'static str = "tags_and_layers";
+}
+
+/// A scene that is part of the finished game.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildScene {
+    /// Below `Assets`, with `/` and its extension.
+    pub path: String,
+    #[serde(default = "is_true")]
+    pub enabled: bool,
+}
+
+fn is_true() -> bool {
+    true
+}
+
+impl BuildScene {
+    /// The name that scripts use.
+    pub fn name(&self) -> &str {
+        let file = self.path.rsplit('/').next().unwrap_or_default();
+        file.rsplit_once('.').map_or(file, |(name, _)| name)
+    }
+}
+
+/// How the project becomes a game that runs without the editor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuildSettings {
+    /// The game starts with the first one that is enabled.
+    pub scenes: Vec<BuildScene>,
+    /// Where the game is put. Relative to the folder of the project.
+    pub output_folder: String,
+    /// Faster to build, and shows where errors in scripts are. The game itself is slower.
+    pub development: bool,
+    /// Whether .NET is part of the game. Otherwise players have to install it.
+    pub include_dotnet: bool,
+}
+
+impl Default for BuildSettings {
+    fn default() -> Self {
+        Self {
+            scenes: Vec::new(),
+            output_folder: "Builds".to_owned(),
+            development: false,
+            include_dotnet: true,
+        }
+    }
+}
+
+impl BuildSettings {
+    /// The scenes that the game contains. Their places are the numbers that scripts use.
+    pub fn enabled_scenes(&self) -> Vec<BuildScene> {
+        let scenes = self.scenes.iter().filter(|scene| scene.enabled);
+        scenes.cloned().collect()
+    }
+}
+
+impl SettingsSection for BuildSettings {
+    const ID: &'static str = "build";
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogoPosition {
+    TopLeft,
+    Top,
+    TopRight,
+    Left,
+    #[default]
+    Center,
+    Right,
+    BottomLeft,
+    Bottom,
+    BottomRight,
+}
+
+impl LogoPosition {
+    /// In the order of rows.
+    pub const ALL: [Self; 9] = [
+        Self::TopLeft,
+        Self::Top,
+        Self::TopRight,
+        Self::Left,
+        Self::Center,
+        Self::Right,
+        Self::BottomLeft,
+        Self::Bottom,
+        Self::BottomRight,
+    ];
+
+    /// From 0 at the left and top to 1 at the right and bottom.
+    pub fn fractions(self) -> [f32; 2] {
+        let place = Self::ALL.iter().position(|other| *other == self);
+        let place = place.unwrap_or_default();
+        [(place % 3) as f32 / 2.0, (place / 3) as f32 / 2.0]
+    }
+}
+
+/// What is seen while the game starts: the logo of the game and that of the engine.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SplashSettings {
+    pub enabled: bool,
+    /// Red, green and blue from 0 to 1.
+    pub background: [f32; 3],
+    /// Seconds, without the time for the fades.
+    pub duration: f32,
+    /// Seconds for appearing, and also for disappearing.
+    pub fade: f32,
+    /// With any key, once the game is loaded.
+    pub can_skip: bool,
+    pub show_logo: bool,
+    /// The id of an image. The name of the game is shown without one.
+    pub logo: u64,
+    pub logo_position: LogoPosition,
+    /// The height as a part of that of the window.
+    pub logo_size: f32,
+    pub show_engine_logo: bool,
+    pub engine_logo_position: LogoPosition,
+    pub engine_logo_size: f32,
+}
+
+impl Default for SplashSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            background: [0.07, 0.075, 0.09],
+            duration: 2.0,
+            fade: 0.5,
+            can_skip: true,
+            show_logo: true,
+            logo: 0,
+            logo_position: LogoPosition::Center,
+            logo_size: 0.35,
+            show_engine_logo: true,
+            engine_logo_position: LogoPosition::BottomRight,
+            engine_logo_size: 0.09,
+        }
+    }
+}
+
+impl SettingsSection for SplashSettings {
+    const ID: &'static str = "splash";
 }
 
 /// A preset for new components of a kind.

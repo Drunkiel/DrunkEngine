@@ -20,6 +20,7 @@ mod files;
 mod project;
 pub mod sections;
 mod settings;
+pub mod storage;
 #[cfg(test)]
 mod test_folder;
 

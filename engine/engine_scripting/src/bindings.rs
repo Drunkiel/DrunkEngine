@@ -39,6 +39,11 @@ fn inherited_from_group(group: Option<&str>) -> &'static [&'static str] {
             "fadeDuration",
             "targetGraphic",
             "navigation",
+            "wrapAround",
+            "selectOnUp",
+            "selectOnDown",
+            "selectOnLeft",
+            "selectOnRight",
         ],
         _ => &[],
     }
@@ -333,6 +338,7 @@ fn type_name(value: ValueType) -> &'static str {
         ValueType::Image => "global::Engine.Texture",
         ValueType::Controller => "global::Engine.RuntimeAnimatorController",
         ValueType::AudioClip => "global::Engine.AudioClip",
+        ValueType::LayerMask => "global::Engine.LayerMask",
     }
 }
 

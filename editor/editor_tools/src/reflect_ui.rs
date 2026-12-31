@@ -8,8 +8,8 @@ use engine_editor::{
     engine_scene::{
         ObjectReference,
         assets::{
-            ControllerReference, FontReference, ImageReference, InputActionsReference,
-            MaterialReference, MeshReference, SpriteReference,
+            AvatarReference, ControllerReference, FontReference, ImageReference,
+            InputActionsReference, MaterialReference, MeshReference, SpriteReference,
         },
         audio::{AudioClipReference, MixerGroupName},
         bevy_reflect::{
@@ -19,8 +19,9 @@ use engine_editor::{
         },
         components::{Color, WithAlpha},
         glam::{Vec2, Vec3},
+        ik::LayerMask,
         sprites::SortingLayerName,
-        ui::{EventCalls, Multiline},
+        ui::{EventCalls, Multiline, ShownIf},
     },
     theme,
 };
@@ -149,6 +150,32 @@ pub struct Sources<'a> {
     pub assets: &'a AssetLibrary,
     pub sorting_layers: &'a [String],
     pub mixer_groups: &'a [String],
+    pub layers: &'a [String],
+}
+
+/// Whether another field makes a field useful, see [`ShownIf`].
+pub fn is_shown(value: &dyn PartialReflect, field: &str) -> bool {
+    let Some(TypeInfo::Struct(info)) = value.get_represented_type_info() else {
+        return true;
+    };
+    let condition = info
+        .field(field)
+        .and_then(|field| field.get_attribute::<ShownIf>());
+    let (Some(ShownIf(other, wanted)), ReflectRef::Struct(value)) =
+        (condition, value.reflect_ref())
+    else {
+        return true;
+    };
+    let Some(other) = value.field(other) else {
+        return true;
+    };
+    if let Some(value) = other.try_downcast_ref::<bool>() {
+        return *value == (*wanted == "true");
+    }
+    match other.reflect_ref() {
+        ReflectRef::Enum(value) => value.variant_name() == *wanted,
+        _ => true,
+    }
 }
 
 /// Adds a row for every field of a struct, except for references to objects and methods that
@@ -170,6 +197,10 @@ pub fn fields(
         }
     };
     let mut changed = Vec::new();
+    let hidden: Vec<bool> = info
+        .iter()
+        .map(|field| !is_shown(value, field.name()) && !mixed.contains(field.name()))
+        .collect();
     let ReflectMut::Struct(value) = value.reflect_mut() else {
         return changed;
     };
@@ -178,6 +209,10 @@ pub fn fields(
         if let Some(label) = axes_label(value, index) {
             axes_row(ui, &label, value, index, mixed, &mut changed);
             index += 3;
+            continue;
+        }
+        if hidden.get(index) == Some(&true) {
+            index += 1;
             continue;
         }
         let field = info.field_at(index);
@@ -369,6 +404,14 @@ fn row(
         return asset_row(ui, label, controller, |ui, current| {
             asset_fields::controller_field(ui, sources.assets, current, mixed)
         });
+    }
+    if let Some(avatar) = value.try_downcast_mut::<AvatarReference>() {
+        return asset_row(ui, label, avatar, |ui, current| {
+            asset_fields::avatar_field(ui, sources.assets, current, mixed)
+        });
+    }
+    if let Some(LayerMask(mask)) = value.try_downcast_mut::<LayerMask>() {
+        return layer_mask_row(ui, label, mask, sources.layers, mixed);
     }
     if let Some(image) = value.try_downcast_mut::<ImageReference>() {
         return asset_row(ui, label, image, |ui, current| {

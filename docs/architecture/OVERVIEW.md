@@ -10,7 +10,10 @@ editor_app ──► editor_tools ───► engine_editor ──► engine_co
     └────────► engine_renderer         └─────► engine_project ◄────────┘
 ```
 
-`engine_editor` also uses `engine_scripting`, which runs C#, `engine_physics`,
+`game_player`, the program of finished games, uses `engine_game`, `engine_renderer` and
+`engine_build`, but no editor code besides that of plugins.
+
+`engine_editor` also uses `engine_build`, and `engine_game`, which uses `engine_scripting`, which runs C#, `engine_physics`,
 `engine_animation` and `engine_audio`. All of them depend on `engine_scene`, the first two also on
 `engine_project`, and `engine_scripting` also on the others and on `engine_input`. `engine_input` uses only `engine_project`. `engine_scene` uses `engine_assets`, which uses `engine_project`.
 `engine_editor` uses `engine_scene` directly, `editor_app` uses
@@ -20,9 +23,11 @@ editor_app ──► editor_tools ───► engine_editor ──► engine_co
 | Crate | Responsibility | Must not |
 |---|---|---|
 | `engine_core` | Services for all modules | depend on UI or graphics |
-| `engine_animation` | Playing clips and controllers, calculating values at a time | depend on UI or scripts |
+| `engine_animation` | Playing clips and controllers, calculating values at a time, retargeting, inverse kinematics | depend on UI or scripts |
 | `engine_audio` | Mixing sounds, groups with effects, the sound device | depend on UI or scripts |
 | `engine_assets` | Importing images, fonts, sounds, models, materials and input actions, sprites, built-in meshes, animation clips, controllers, presets, `.meta` files | depend on UI, Vulkan or scenes |
+| `engine_game` | A frame of a game, changing scenes, plugins for games, the splash screen | know whether the editor or a finished game uses it, besides `Application.isEditor` |
+| `engine_build` | Putting finished games together | depend on UI |
 | `engine_input` | Devices, input actions, gamepads | depend on UI, scenes or scripts |
 | `engine_scene` | Objects, components, scene files, prefabs, layout and reactions of user interfaces, what to draw | depend on UI or Vulkan |
 | `engine_scripting` | Compiling and running C# scripts, access of scripts to the scene | depend on UI |
@@ -34,6 +39,7 @@ editor_app ──► editor_tools ───► engine_editor ──► engine_co
 | `managed/Engine.API` | What games use in C# | show how the engine works inside |
 | `managed/Engine.Managed` | Entry points for `engine_scripting`, loading of scripts | be used by games |
 | `editor_app` | OS windows, event loop, extension list | contain tools |
+| `game_player` | Window and event loop of finished games, list of plugins | contain what the editor needs, too |
 | `sample_plugin` | Example extension | |
 
 ## One frame
@@ -61,9 +67,13 @@ While the game is playing, one of the OS windows also advances it before drawing
 4. Physics shows its objects between the last two steps.
 5. Scripts: Update and coroutines.
 6. Systems written in Rust.
-7. Animators, then the events of their clips.
+7. Animators, root motion or OnAnimatorMove, OnAnimatorIK, inverse kinematics, then the events of
+   their clips. What inverse kinematics has bent is put back before step 1 of the next frame.
 8. Scripts: LateUpdate; then destroyed objects are removed.
 9. Audio Sources. The device takes the mixed sound in a thread of its own.
+
+`engine_game` does all of this, in the editor and in finished games. If a script has asked for
+another scene, it is opened at the end.
 
 In the main window the editor also compiles changed scripts, and records
 changes for Undo once the user has finished them.

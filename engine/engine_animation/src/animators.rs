@@ -5,12 +5,18 @@ use engine_scene::{
     ComponentRegistry, GameObject, ObjectId, Scene,
     animation::{Animator, AnimatorUpdateMode},
     assets::Assets,
+    components::Transform,
     engine_assets::animation::ClipEvent,
+    glam::{Quat, Vec3},
     is_active,
 };
 use serde_json::Value;
 
-use crate::{ScriptValue, instance::Instance};
+use crate::{
+    Ik, ScriptValue,
+    ik::IkGoals,
+    instance::{Instance, Setup},
+};
 
 /// Calls a method of the scripts on an object.
 #[derive(Clone, Debug, PartialEq)]
@@ -19,9 +25,28 @@ pub struct EventMessage {
     pub event: ClipEvent,
 }
 
-/// What scripts have to know after a frame.
+/// How an Animator moves its object in a frame, in the axes of the world.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObjectMotion {
+    pub entity: Entity,
+    pub object: ObjectId,
+    pub position: Vec3,
+    /// Comes before the rotation of the object.
+    pub rotation: Quat,
+    /// Whether the animation decides about the height, and not gravity.
+    pub moves_height: bool,
+    /// How long the movement takes, in seconds.
+    pub delta: f32,
+    /// Whether the object has to move. Otherwise only scripts may want to know.
+    pub is_applied: bool,
+}
+
+/// What scripts and the rest of the game have to know after a frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AnimationOutput {
+    /// The Animators that have moved something.
+    pub updated: Vec<(Entity, ObjectId)>,
+    pub motions: Vec<ObjectMotion>,
     pub values: Vec<ScriptValue>,
     pub events: Vec<EventMessage>,
 }
@@ -50,6 +75,7 @@ impl Animators {
         let registry = scene.registry().clone();
         let world = scene.world_mut();
         world.insert_resource(defaults);
+        world.insert_resource(Ik::default());
         world.insert_resource(Self {
             registry,
             instances: HashMap::new(),
@@ -60,6 +86,7 @@ impl Animators {
     pub fn stop(world: &mut World) {
         world.remove_resource::<Self>();
         world.remove_resource::<ScriptDefaults>();
+        world.remove_resource::<Ik>();
     }
 
     /// Advances the Animators after Update of scripts, except for those that belong to
@@ -113,6 +140,15 @@ impl Animators {
             Self::with(world, entity, |world, instance| {
                 instance.update(delta * animator.speed, object, &mut output.events);
                 instance.write(world, &mut output.values);
+                instance.goals = IkGoals::default();
+                instance.wants_motion = false;
+                instance.delta = delta;
+                output.updated.push((entity, object));
+                if instance.has_motion {
+                    output
+                        .motions
+                        .push(motion_of(world, entity, object, &animator, instance, delta));
+                }
             });
         }
         if let Some(mut animators) = world.remove_resource::<Self>() {
@@ -134,6 +170,7 @@ impl Animators {
         let animator = *world.get::<Animator>(entity)?;
         let assets = world.resource::<Assets>().clone();
         let controller = assets.controller(animator.controller.0);
+        let setup = Setup::new(&assets, &animator);
         let mut animators = world.get_resource_mut::<Self>()?;
         let registry = animators.registry.clone();
         let old = animators.instances.remove(&entity);
@@ -141,19 +178,20 @@ impl Animators {
         let controller = controller?.clone();
         let mut instance = match old {
             Some(old)
-                if old.controller.id == controller.id && !old.is_outdated(&assets, &controller) =>
+                if old.controller.id == controller.id
+                    && !old.is_outdated(&assets, &controller, &setup) =>
             {
                 old
             }
             Some(mut old) => {
                 old.restore(world);
-                let mut new = Instance::new(world, entity, registry, &assets, controller);
+                let mut new = Instance::new(world, entity, registry, &assets, controller, setup);
                 if new.controller.id == old.controller.id {
                     new.keep_state_of(&old);
                 }
                 new
             }
-            None => Instance::new(world, entity, registry, &assets, controller),
+            None => Instance::new(world, entity, registry, &assets, controller, setup),
         };
         let result = run(world, &mut instance);
         world
@@ -161,6 +199,26 @@ impl Animators {
             .instances
             .insert(entity, instance);
         Some(result)
+    }
+
+    /// What scripts want the bones of the active persons to do.
+    pub(crate) fn take_goals(world: &mut World) -> Vec<(Entity, IkGoals)> {
+        let Some(animators) = world.get_resource::<Self>() else {
+            return Vec::new();
+        };
+        let instances = animators.instances.iter();
+        let mut goals: Vec<_> = instances
+            .filter(|(_, instance)| instance.goals.is_used())
+            .filter(|(entity, _)| is_active(world, **entity))
+            .map(|(entity, instance)| (*entity, instance.goals.clone()))
+            .collect();
+        goals.sort_by_key(|(entity, _)| *entity);
+        goals
+    }
+
+    /// Whether a script has asked in OnAnimatorMove to move the object as usual.
+    pub fn wants_motion(world: &World, entity: Entity) -> bool {
+        Self::get(world, entity).is_some_and(|instance| instance.wants_motion)
     }
 
     /// Looks up the objects of an Animator again, after objects were added or renamed.
@@ -199,5 +257,29 @@ impl Animators {
                 instance.set_parameter(index, value);
             }
         });
+    }
+}
+
+fn motion_of(
+    world: &World,
+    entity: Entity,
+    object: ObjectId,
+    animator: &Animator,
+    instance: &Instance,
+    delta: f32,
+) -> ObjectMotion {
+    let rotation = Transform::world_rotation(world, entity);
+    let scale = Transform::world_matrix(world, entity)
+        .to_scale_rotation_translation()
+        .0;
+    let motion = instance.motion;
+    ObjectMotion {
+        entity,
+        object,
+        position: rotation * (motion.position * scale),
+        rotation: (rotation * motion.rotation * rotation.inverse()).normalize(),
+        moves_height: instance.moves_height,
+        delta,
+        is_applied: animator.apply_root_motion,
     }
 }

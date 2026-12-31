@@ -20,6 +20,7 @@ use crate::{
         Camera, DirectionalLight, MeshRenderer, PointLight, SkinnedMeshRenderer, Sky, SpotLight,
         Transform,
     },
+    ik::{CHAIN_IK, ChainIK, FOOT_IK, FootIK, LOOK_AT_IK, LookAtIK, TWO_BONE_IK, TwoBoneIK},
     input::{EVENT_SYSTEM, EventSystem, PLAYER_INPUT, PlayerInput},
     interop::{ComponentField, ComponentFunction, ComponentMethod, WorldFunction, fields_of},
     object::{ObjectId, has_references, map_references},
@@ -32,9 +33,11 @@ use crate::{
     },
     sprites::SpriteRenderer,
     ui::{
-        BUTTON, Button, CANVAS, Canvas, CanvasScaler, ContentSizeFitter, GridLayoutGroup,
-        HorizontalLayoutGroup, Image, LayoutElement, RECT_TRANSFORM, RectMask2D, RectTransform,
-        SLIDER, Slider, TOGGLE, Text, Toggle, VerticalLayoutGroup,
+        AspectRatioFitter, BUTTON, Button, CANVAS, Canvas, CanvasScaler, ContentSizeFitter,
+        DROPDOWN, Dropdown, GridLayoutGroup, HorizontalLayoutGroup, INPUT_FIELD, Image, InputField,
+        LayoutElement, Mask, Outline, RECT_TRANSFORM, RectMask2D, RectTransform, SCROLL_RECT,
+        SCROLLBAR, SLIDER, SafeArea, ScrollRect, Scrollbar, Shadow, Slider, TEXT, TOGGLE, Text,
+        Toggle, VerticalLayoutGroup,
     },
 };
 
@@ -279,7 +282,7 @@ impl ComponentRegistry {
         fn add_ui(registry: &mut ComponentRegistry) {
             add::<RectTransform>(registry, RECT_TRANSFORM, "Rect Transform");
             macro_rules! add_elements {
-                ($($type:ty, $id:literal, $name:literal;)*) => {$(
+                ($($type:ty, $id:expr, $name:literal;)*) => {$(
                     add::<$type>(registry, $id, $name)
                         .map(|builder| builder.requires(RECT_TRANSFORM));
                 )*};
@@ -289,13 +292,19 @@ impl ComponentRegistry {
             add_elements! {
                 CanvasScaler, "engine.canvas_scaler", "Canvas Scaler";
                 Image, "engine.image", "Image";
-                Text, "engine.text", "Text";
+                Text, TEXT, "Text";
                 RectMask2D, "engine.rect_mask_2d", "Rect Mask 2D";
                 HorizontalLayoutGroup, "engine.horizontal_layout_group", "Horizontal Layout Group";
                 VerticalLayoutGroup, "engine.vertical_layout_group", "Vertical Layout Group";
                 GridLayoutGroup, "engine.grid_layout_group", "Grid Layout Group";
                 LayoutElement, "engine.layout_element", "Layout Element";
                 ContentSizeFitter, "engine.content_size_fitter", "Content Size Fitter";
+                AspectRatioFitter, "engine.aspect_ratio_fitter", "Aspect Ratio Fitter";
+                SafeArea, "engine.safe_area", "Safe Area";
+                Mask, "engine.mask", "Mask";
+                ScrollRect, SCROLL_RECT, "Scroll Rect";
+                Shadow, "engine.shadow", "Shadow";
+                Outline, "engine.outline", "Outline";
             }
         }
         fn add_selectable<T: SceneComponent>(
@@ -358,12 +367,19 @@ impl ComponentRegistry {
         add::<Sky>(&mut registry, "engine.sky", "Sky");
         add::<SpriteRenderer>(&mut registry, "engine.sprite_renderer", "Sprite Renderer");
         add::<Animator>(&mut registry, ANIMATOR, "Animator");
+        add::<TwoBoneIK>(&mut registry, TWO_BONE_IK, "Two Bone IK");
+        add::<LookAtIK>(&mut registry, LOOK_AT_IK, "Look At IK");
+        add::<ChainIK>(&mut registry, CHAIN_IK, "Chain IK");
+        add::<FootIK>(&mut registry, FOOT_IK, "Foot IK");
         add::<AudioSource>(&mut registry, AUDIO_SOURCE, "Audio Source");
         add::<AudioListener>(&mut registry, AUDIO_LISTENER, "Audio Listener");
         add_ui(&mut registry);
         add_selectable::<Button>(&mut registry, BUTTON, "Button");
         add_selectable::<Slider>(&mut registry, SLIDER, "Slider");
         add_selectable::<Toggle>(&mut registry, TOGGLE, "Toggle");
+        add_selectable::<Scrollbar>(&mut registry, SCROLLBAR, "Scrollbar");
+        add_selectable::<InputField>(&mut registry, INPUT_FIELD, "Input Field");
+        add_selectable::<Dropdown>(&mut registry, DROPDOWN, "Dropdown");
         add::<EventSystem>(&mut registry, EVENT_SYSTEM, "Event System");
         add::<PlayerInput>(&mut registry, PLAYER_INPUT, "Player Input");
         add::<Rigidbody>(&mut registry, RIGIDBODY, "Rigidbody");

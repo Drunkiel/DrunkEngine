@@ -15,10 +15,11 @@ use serde_json::Value;
 use crate::{
     ComponentRegistry, GameObject, ObjectId, Scene,
     assets::{
-        ControllerReference, FontReference, ImageReference, InputActionsReference,
+        AvatarReference, ControllerReference, FontReference, ImageReference, InputActionsReference,
         MaterialReference, MeshReference, SpriteReference,
     },
     audio::AudioClipReference,
+    ik::LayerMask,
     object::ObjectReference,
 };
 
@@ -44,6 +45,11 @@ pub struct Animator {
     /// Stops where it is while this is off.
     pub enabled: bool,
     pub controller: ControllerReference,
+    /// The person that the bones below this object are. With it, animations of other persons
+    /// can be played.
+    pub avatar: AvatarReference,
+    /// Lets animations move the object, or its Rigidbody.
+    pub apply_root_motion: bool,
     pub speed: f32,
     pub update_mode: AnimatorUpdateMode,
 }
@@ -53,6 +59,8 @@ impl Default for Animator {
         Self {
             enabled: true,
             controller: ControllerReference::default(),
+            avatar: AvatarReference::default(),
+            apply_root_motion: false,
             speed: 1.0,
             update_mode: AnimatorUpdateMode::Normal,
         }
@@ -144,6 +152,8 @@ fn collect(value: &dyn PartialReflect, path: &mut String, fields: &mut Vec<Anima
         info.is::<ObjectReference>()
             || info.is::<InputActionsReference>()
             || info.is::<ControllerReference>()
+            || info.is::<AvatarReference>()
+            || info.is::<LayerMask>()
             || info.is::<AudioClipReference>()
     });
     if is_reference {

@@ -39,6 +39,9 @@ public static class AnimatorCalls
     public static AnimatorStateInfo StateInfo(Component animator, int layer, bool next) =>
         Native.GetStateInfo(animator.gameObject.Id, layer, next);
 
+    /// <summary>The Transform of an object, or null for 0.</summary>
+    public static Transform? Object(ulong id) => ObjectTable.Get(id)?.transform;
+
     private static void Report(bool found, Component animator, int state, string? name)
     {
         if (!found)

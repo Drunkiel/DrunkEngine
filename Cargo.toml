@@ -4,8 +4,10 @@ members = [
     "engine/engine_animation",
     "engine/engine_assets",
     "engine/engine_audio",
+    "engine/engine_build",
     "engine/engine_core",
     "engine/engine_editor",
+    "engine/engine_game",
     "engine/engine_input",
     "engine/engine_physics",
     "engine/engine_project",
@@ -14,6 +16,7 @@ members = [
     "engine/engine_scripting",
     "editor/editor_tools",
     "editor/editor_app",
+    "player/game_player",
     "plugins/sample_plugin",
 ]
 default-members = ["editor/editor_app"]
@@ -28,8 +31,10 @@ rust-version = "1.95"
 engine_animation = { path = "engine/engine_animation" }
 engine_assets = { path = "engine/engine_assets" }
 engine_audio = { path = "engine/engine_audio" }
+engine_build = { path = "engine/engine_build" }
 engine_core = { path = "engine/engine_core" }
 engine_editor = { path = "engine/engine_editor" }
+engine_game = { path = "engine/engine_game" }
 engine_input = { path = "engine/engine_input" }
 engine_physics = { path = "engine/engine_physics" }
 engine_project = { path = "engine/engine_project" }
@@ -89,6 +94,8 @@ bytemuck = { version = "1.25", features = ["derive"] }
 glam = { version = "0.33", features = ["bytemuck"] }
 # Gamepads. Needs libudev on Linux.
 gilrs = "0.11.2"
+# For the signals of .NET.
+libc = "0.2"
 libloading = "0.8"
 log = "0.4"
 naga = { version = "30.0", features = ["wgsl-in", "spv-out"] }

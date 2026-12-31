@@ -13,13 +13,19 @@ use crate::AssetId;
 
 mod controller;
 mod curve;
+mod humanoid;
 
 pub use controller::{
     BlendChild, BlendTree, Condition, ConditionMode, ControllerAsset, ControllerData, Interruption,
-    Layer, LayerBlending, Motion, Parameter, ParameterKind, State, StateId, Transition,
-    TransitionSource, TransitionTarget, TreeKind,
+    Layer, LayerBlending, MachineId, Motion, Parameter, ParameterKind, State, StateId,
+    StateMachine, TOP, Transition, TransitionSource, TransitionTarget, TreeKind,
 };
 pub use curve::{Curve, Keyframe, Tangents};
+pub(crate) use humanoid::avatar_of;
+pub use humanoid::{
+    AnimationType, Avatar, AvatarNode, AvatarPose, AvatarSettings, HUMAN_BONES, HumanBone,
+    MissingBones, map_bones, misplaced_bones,
+};
 
 /// The component of a [`Property`] that belongs to the object itself, such as `active`.
 pub const OBJECT: &str = "object";
@@ -224,6 +230,29 @@ impl Keys<Quat> {
     }
 }
 
+/// Which movements of a character stay in its pose. The others move the object with the
+/// Animator, or are left out if that does not use them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RootSettings {
+    pub keep_rotation: bool,
+    /// Up and down.
+    pub keep_height: bool,
+    /// On the ground.
+    pub keep_position: bool,
+}
+
+impl Default for RootSettings {
+    fn default() -> Self {
+        // Hips always turn and bob a little, which should not move the whole object.
+        Self {
+            keep_rotation: true,
+            keep_height: true,
+            keep_position: false,
+        }
+    }
+}
+
 /// How values change over time. The contents of an `.anim` file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -232,6 +261,11 @@ pub struct AnimationClip {
     pub frame_rate: f32,
     /// Starts again at the end.
     pub loop_time: bool,
+    /// The model whose bones the paths belong to, if it is a person or has a root. 0 for none.
+    #[serde(skip_serializing_if = "is_default")]
+    pub model: AssetId,
+    #[serde(skip_serializing_if = "is_default")]
+    pub root: RootSettings,
     pub curves: Vec<CurveTrack>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<ValueTrack>,
@@ -248,6 +282,8 @@ impl Default for AnimationClip {
         Self {
             frame_rate: 60.0,
             loop_time: false,
+            model: 0,
+            root: RootSettings::default(),
             curves: Vec::new(),
             values: Vec::new(),
             events: Vec::new(),

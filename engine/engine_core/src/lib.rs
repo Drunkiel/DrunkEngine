@@ -1,4 +1,4 @@
-//! Engine services shared by the editor, its tools and (later) the game runtime.
+//! Engine services shared by the editor, its tools and finished games.
 //!
 //! This crate must not depend on any UI or graphics library.
 

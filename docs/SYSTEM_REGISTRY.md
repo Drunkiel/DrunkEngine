@@ -11,12 +11,20 @@ Check this list and the source before adding a system. Status is one of
 | Frame rate of the game | `engine_core/src/frame_rate.rs` | `FrameRate`, `SceneEditor::frame_rate` | working |
 | Projects | `engine_project/src/project.rs` | `Project` | working |
 | Project settings | `engine_project/src/settings.rs` | `SettingsSection`, `ProjectSettings` | working |
-| Engine settings sections | `engine_project/src/sections.rs` | `PlayerSettings` and others | partial: Player, anti-aliasing and tags are not used |
+| Engine settings sections | `engine_project/src/sections.rs` | `PlayerSettings` and others | partial: anti-aliasing and tags are not used |
+| Files in folders or packs | `engine_project/src/storage.rs` | `storage::read`, `mount`, `write_pack` | working |
+| Running a game, changing scenes | `engine_game/src/game.rs`, `clock.rs` | `Game`, `FrameClock` | working |
+| Components and systems for the editor and games | `engine_game/src/plugin.rs` | `GamePlugin` | working |
+| Splash screen | `engine_game/src/splash.rs` | `Splash`, `SplashSettings` | working |
+| Building games | `engine_build/src/lib.rs`, `player.rs` | `BuildTask`, `EditorCommand::BuildGame` | partial: only for the system of the editor; Windows was not tried |
+| Finished games | `player/game_player/src/app.rs` | `game_player` | working |
+| C# classes for the game and its scenes | `managed/Engine.API/Application.cs`, `SceneManager.cs` | `Application`, `SceneManager` | working |
 | Files in `Assets` | `engine_project/src/assets.rs` | `assets::list`, `create_folder`, `rename`, `delete` | working |
 | Images, sprites, fonts, models, materials, prefabs and input actions of a project | `engine_assets/src/library.rs` | `AssetLibrary`, `TextureAsset`, `Assets` in the world | partial: PNG, JPG, BMP, TGA, HDR, TTF, OTF, input actions, models, sounds |
 | Importing models | `engine_assets/src/model/` | `ModelAsset`, `ModelData`, `ModelSettings` | partial: glTF, GLB, FBX, OBJ, STL with bones and animations; no blend shapes |
 | Animation clips, curves | `engine_assets/src/animation/` | `AnimationClip`, `Curve`, `ClipReference` | working |
-| Animator controllers | `engine_assets/src/animation/controller.rs` | `ControllerData`, `ControllerAsset` | partial: no nested state machines |
+| Animator controllers | `engine_assets/src/animation/controller.rs` | `ControllerData`, `StateMachine`, `ControllerAsset` | partial: no synchronized layers |
+| Persons: bones by name, T-pose | `engine_assets/src/animation/humanoid.rs` | `Avatar`, `HumanBone`, `AvatarSettings`, `AssetLibrary::avatar` | partial: no muscles |
 | Reading sounds | `engine_assets/src/audio.rs` | `AudioClipAsset`, `AudioData` | working: whole files in memory |
 | Files with presets | `engine_assets/src/preset.rs` | `PresetData`, `ImportSettings` | working |
 | Materials | `engine_assets/src/material.rs` | `MaterialAsset`, `MaterialData` | working: Standard and Unlit; no own shaders |
@@ -42,17 +50,26 @@ Check this list and the source before adding a system. Status is one of
 | Audio Source and Audio Listener components | `engine_scene/src/audio.rs` | `AudioSource`, `AudioListener` | working |
 | Playing sounds | `engine_audio/src/sources.rs`, `mixer.rs`, `output.rs` | `Audio`, `Mixer`, `AudioOutput` | partial: no Doppler or streaming |
 | Groups of sounds with effects | `engine_audio/src/bus.rs`, `engine_project/src/sections.rs` | `MixerSettings`, `Audio::set_group_value`, `Mixer::set_groups` | working |
-| Playing animations | `engine_animation/src/animators.rs`, `instance.rs` | `Animators` | partial: no root motion, IK or retargeting of humanoids |
+| Playing animations | `engine_animation/src/animators.rs`, `instance.rs` | `Animators`, `AnimationOutput` | partial: root motion only from the first layer, no blend shapes |
+| Animations for other skeletons | `engine_animation/src/retarget.rs`, `prepare.rs` | internal | working |
+| Root motion of clips | `engine_animation/src/root.rs` | `RootMotion`, `ObjectMotion` | working |
+| Applying root motion, ground for feet | `engine_game/src/animation.rs`, `engine_physics/src/root_motion.rs` | `Movement` | working |
+| Inverse kinematics | `engine_scene/src/ik.rs`, `engine_animation/src/ik/` | `TwoBoneIK`, `LookAtIK`, `ChainIK`, `FootIK`, `Ik` | partial: only while the game runs |
 | Clips at a time without a game | `engine_animation/src/preview.rs` | `ClipPreview` | working |
 | Benchmark for animations | `engine_animation/examples/benchmark.rs` | `cargo run --release --example benchmark -p engine_animation` | working |
 | Sky | `engine_scene/src/sky.rs` | `Sky` | working: one per scene |
 | References to assets, materials changed by scripts, sorting layers | `engine_scene/src/assets.rs` | `SpriteReference`, `MeshReference`, `MaterialReference`, `RuntimeMaterials`, `SortingLayers` | working |
 | Sprites, and triangles for sprites and user interfaces | `engine_scene/src/sprites.rs` | `SpriteRenderer`, `outlines` | working |
-| Components of user interfaces | `engine_scene/src/ui/mod.rs` | `Canvas`, `RectTransform`, `Button` and others | partial: no text fields, scroll views or dropdowns |
-| Reactions of user interfaces to the player | `engine_scene/src/ui/events.rs` | `events::update`, `UiState`, `UiMessage` | working |
+| Components of user interfaces | `engine_scene/src/ui/mod.rs` | `Canvas`, `RectTransform`, `Button` and others | partial: no groups of toggles |
+| Reactions of user interfaces to the player, navigation | `engine_scene/src/ui/events.rs` | `events::update`, `UiState`, `UiMessage`, `neighbors` | working |
+| Writing in input fields | `engine_scene/src/ui/events/editing.rs` | `TextEvent`, `UiState::edit` | partial: no Undo |
+| Scroll views | `engine_scene/src/ui/events/scrolling.rs` | `ScrollRect`, `Scrollbar` | working |
+| Lists of dropdowns | `engine_scene/src/ui/events/dropdown.rs` | `Dropdown` | working |
+| Keyboard on the screen | `engine_scene/src/ui/events/keyboard.rs` | internal | working |
 | Event System and Player Input components | `engine_scene/src/input.rs` | `EventSystem`, `PlayerInput` | working: one player |
 | Layout of user interfaces | `engine_scene/src/ui/layout.rs` | `layout_canvas` | working |
-| Text | `engine_scene/src/ui/text.rs` | `TextCache` | partial: one style per text, left to right |
+| Text | `engine_scene/src/ui/text.rs` | `TextCache` | partial: only from left to right, no joined letters |
+| Tags in texts | `engine_scene/src/ui/markup.rs` | internal | working |
 | What to draw | `engine_scene/src/render.rs` | `RenderView`, `collect`, `game_view`, `Frustum` | working |
 | Picking | `engine_scene/src/picking.rs` | `Ray`, `pick`, `pick_rect` | working |
 | Fields and functions for other languages | `engine_scene/src/interop.rs` | `ComponentField`, `ComponentBuilder::function`, `world_function` | partial: no lists or nested structs |
@@ -80,7 +97,7 @@ Check this list and the source before adding a system. Status is one of
 | Generated C# classes for input actions | `engine_scripting/src/input_class.rs` | internal | working |
 | C# classes for user interfaces and Player Input | `engine_scripting/src/ui.cs` | `Selectable`, `EventSystem`, `PlayerInput` | working |
 | C# classes for sounds | `engine_scripting/src/audio.cs`, `managed/Engine.API/Audio.cs` | `AudioSource`, `AudioClip`, `AudioMixer` | working |
-| C# class for Animators | `engine_scripting/src/animation.cs`, `managed/Engine.API/Animation.cs` | `Animator`, `AnimatorStateInfo`, `AnimationEvent` | working |
+| C# class for Animators | `engine_scripting/src/animation.cs`, `managed/Engine.API/Animation.cs` | `Animator`, `AnimatorStateInfo`, `AnimationEvent`, `HumanBodyBones`, `AvatarIKGoal` | working |
 | C# classes for lights | `engine_scripting/src/rendering.cs` | `Light` | working |
 | Materials, meshes and models in C# | `managed/Engine.API/Materials.cs`, `Renderer.cs`, `Prefab.cs` | `Material`, `Mesh`, `Model`, `Prefab`, `Renderer` | partial: meshes cannot be created |
 | C# API | `managed/Engine.API` | `MonoBehaviour`, `GameObject` | working |
@@ -116,7 +133,7 @@ Check this list and the source before adding a system. Status is one of
 | Scene window, camera, handles | `editor_tools/src/scene_view/` | `BuiltinTools` | working |
 | Handles for elements of user interfaces | `editor_tools/src/scene_view/rect_tool.rs` | internal | working |
 | Outlines of colliders and joints | `editor_tools/src/scene_view/colliders.rs` | internal | working |
-| Game window | `editor_tools/src/game_view.rs` | `BuiltinTools` | working |
+| Game window, sizes of screens | `editor_tools/src/game_view.rs` | `BuiltinTools` | working |
 | Hierarchy window, search by name | `editor_tools/src/hierarchy.rs` | `BuiltinTools` | working |
 | Inspector window | `editor_tools/src/inspector.rs` | `BuiltinTools` | working |
 | What selected objects have in common | `editor_tools/src/shared.rs` | internal | working |
@@ -131,6 +148,8 @@ Check this list and the source before adding a system. Status is one of
 | Small 3D pictures in the Inspector | `editor_tools/src/preview.rs` | internal | working |
 | Animation window | `editor_tools/src/animation_window/` | `BuiltinTools` | working |
 | Animator window | `editor_tools/src/animator_window/` | `BuiltinTools` | working |
+| Avatar window | `editor_tools/src/avatar_window.rs` | `BuiltinTools` | working |
+| Settings of fonts in the Inspector | `editor_tools/src/font_ui.rs` | `SceneEditor::set_font_settings` | working |
 | Sounds in the Inspector | `editor_tools/src/audio_ui.rs` | `SceneEditor::preview_sound` | working |
 | Audio Mixer window and page of the settings | `editor_tools/src/audio_mixer.rs` | `BuiltinTools` | working |
 | Presets in the Inspector and the project settings | `editor_tools/src/preset_ui.rs` | internal | working |
@@ -144,6 +163,8 @@ Check this list and the source before adding a system. Status is one of
 | Prefabs in the Inspector | `editor_tools/src/prefab_ui.rs` | internal | working |
 | Console window, details of a message | `editor_tools/src/console.rs` | `BuiltinTools` | working |
 | Project Settings window | `editor_tools/src/project_settings.rs`, `settings_pages.rs` | `BuiltinTools` | working |
+| Build Settings window | `editor_tools/src/build_settings.rs` | `BuiltinTools` | working |
+| Splash Screen page | `editor_tools/src/splash_ui.rs` | `BuiltinTools` | working |
 | Frame Stats window | `editor_tools/src/frame_stats.rs` | `BuiltinTools` | working |
 | Application and event loop | `editor_app/src/lib.rs` | `EditorApp` | working |
 | Notes window, Rotator component and system | `plugins/sample_plugin/src/lib.rs` | `SamplePlugin` | example |
@@ -153,5 +174,5 @@ Projects for testing by hand are listed in
 
 Not implemented: recording of sounds, snapshots of the Audio Mixer, shadows of point and spot lights, own shaders,
 several players with a device each, polygon and edge colliders and joints for 2D physics,
-tilemaps, tags, character controllers, engine plugins without the
-editor, game runtime.
+tilemaps, tags, character controllers, building games for other systems, icons of games,
+several scenes at once.

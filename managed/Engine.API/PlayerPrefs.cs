@@ -97,17 +97,5 @@ public static class PlayerPrefs
         return [];
     }
 
-    private static string FilePath()
-    {
-        string folder = Environment.GetFolderPath(
-            Environment.SpecialFolder.ApplicationData, Environment.SpecialFolderOption.DoNotVerify);
-        return Path.Combine(folder, Folder(Native.CompanyName), Folder(Native.ProductName), "PlayerPrefs.json");
-    }
-
-    /// <summary>Names can contain characters that folders cannot have.</summary>
-    private static string Folder(string name)
-    {
-        string cleaned = string.Join("_", name.Split([.. Path.GetInvalidFileNameChars(), '/', '\\', ':'])).Trim(' ', '.');
-        return cleaned.Length > 0 ? cleaned : "Unnamed";
-    }
+    private static string FilePath() => Path.Combine(Application.persistentDataPath, "PlayerPrefs.json");
 }

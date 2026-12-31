@@ -10,7 +10,7 @@ use engine_editor::{
     EditorContext, EditorWindow, PlayState, SceneEditor,
     engine_animation::{Animators, LayerStatus},
     engine_assets::animation::{
-        ControllerAsset, ControllerData, Layer, Parameter, ParameterKind, StateId,
+        ControllerAsset, ControllerData, Layer, MachineId, Parameter, ParameterKind, StateId, TOP,
         TransitionSource, TransitionTarget,
     },
     engine_scene::{ObjectId, animation::Animator},
@@ -25,6 +25,7 @@ enum Selection {
     #[default]
     Layer,
     State(StateId),
+    Machine(MachineId),
     /// The transitions between two nodes, and the one of them that is shown.
     Transition(TransitionSource, TransitionTarget, usize),
 }
@@ -39,6 +40,8 @@ pub struct AnimatorWindow {
     data: ControllerData,
     is_changed: bool,
     layer: usize,
+    /// The state machine whose inside is shown. 0 for the layer itself.
+    machine: MachineId,
     selection: Selection,
     view: View,
     shows_layers: bool,
@@ -61,10 +64,7 @@ impl EditorWindow for AnimatorWindow {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
         icons::ANIMATOR.paint(ui.painter(), rect.shrink(2.0), kind::ANIMATION);
         ui.label(name);
-        if self.data.layers.len() > 1 {
-            theme::tool_separator(ui);
-            ui.weak(&self.data.layers[self.layer].name);
-        }
+        self.machine_path(ui);
         theme::tool_separator(ui);
         if theme::icon_button(ui, icons::SELECT_ALL, "Show all states").clicked() {
             self.view.fit_soon();
@@ -118,6 +118,33 @@ impl EditorWindow for AnimatorWindow {
 }
 
 impl AnimatorWindow {
+    /// The layer and the state machines around what is shown. A click leads back to them.
+    fn machine_path(&mut self, ui: &mut Ui) {
+        let layer = &self.data.layers[self.layer];
+        if self.data.layers.len() < 2 && layer.machines.is_empty() {
+            return;
+        }
+        theme::tool_separator(ui);
+        let above = layer.machines_above(self.machine);
+        let mut path: Vec<_> = above.map(|m| (m.id, m.name.clone())).collect();
+        path.push((TOP, layer.name.clone()));
+        path.reverse();
+        let mut opened = None;
+        for (index, (id, name)) in path.iter().enumerate() {
+            if index > 0 {
+                ui.weak("›");
+            }
+            if *id == self.machine {
+                ui.label(name);
+            } else if ui.selectable_label(false, name).clicked() {
+                opened = Some(*id);
+            }
+        }
+        if let Some(id) = opened {
+            self.open_machine(id);
+        }
+    }
+
     fn follow_selection(&mut self, scene: &SceneEditor) {
         if self.is_changed {
             return;
@@ -155,6 +182,7 @@ impl AnimatorWindow {
         }
         if !is_same {
             self.layer = 0;
+            self.machine = TOP;
             self.selection = Selection::Layer;
             self.view.fit_soon();
         }
@@ -165,9 +193,14 @@ impl AnimatorWindow {
     /// Something else may have been removed, also by Undo.
     fn keep_selection_valid(&mut self) {
         let layer = &self.data.layers[self.layer];
+        if self.machine != TOP && layer.machine(self.machine).is_none() {
+            self.machine = TOP;
+            self.view.fit_soon();
+        }
         let exists = match self.selection {
             Selection::Layer => true,
             Selection::State(id) => layer.state(id).is_some(),
+            Selection::Machine(id) => layer.machine(id).is_some(),
             Selection::Transition(from, to, index) => {
                 let transitions = layer.transitions.iter();
                 transitions.filter(|t| t.from == from && t.to == to).count() > index
@@ -187,6 +220,12 @@ impl AnimatorWindow {
                 let state = &layer.states[index];
                 let name = layer.unused_name(state.name.trim(), state.id);
                 layer.states[index].name = name;
+            }
+            for index in 0..layer.machines.len() {
+                let machine = &layer.machines[index];
+                let name = machine.name.trim();
+                let name = layer.unused_machine_name(name, machine.id, machine.parent);
+                layer.machines[index].name = name;
             }
         }
         let Some(path) = &self.path else {
@@ -259,6 +298,7 @@ impl AnimatorWindow {
             let row = theme::list_row(ui, icons::SCENE, kind::ANIMATION, &name, 0, is_open);
             if row.clicked() {
                 self.layer = index;
+                self.machine = TOP;
                 self.selection = Selection::Layer;
                 self.view.fit_soon();
             }
@@ -289,11 +329,13 @@ impl AnimatorWindow {
         if let Some(index) = moved {
             self.data.layers.swap(index, index + 1);
             self.layer = 0;
+            self.machine = TOP;
             self.selection = Selection::Layer;
         }
         if let Some(index) = removed {
             self.data.layers.remove(index);
             self.layer = 0;
+            self.machine = TOP;
             self.selection = Selection::Layer;
             self.view.fit_soon();
         }
@@ -306,6 +348,7 @@ impl AnimatorWindow {
                 ..Layer::default()
             });
             self.layer = self.data.layers.len() - 1;
+            self.machine = TOP;
             self.selection = Selection::Layer;
             self.view.fit_soon();
         }

@@ -1,6 +1,4 @@
-use engine_scene::{
-    ComponentBuilder, ComponentRegistry, SceneComponent, bevy_ecs::schedule::Schedule,
-};
+use engine_game::{GamePlugin, GameRegistrar};
 
 use crate::{
     EditorWindow, RegistryError, SettingsPage, SettingsRegistry, WindowDescriptor, WindowRegistry,
@@ -8,9 +6,8 @@ use crate::{
 
 /// Adds tools to the editor.
 ///
-/// This is not an engine plugin: engine plugins (importers, components,
-/// runtime systems) will get their own interface when the engine has something
-/// for them to extend.
+/// This is not part of finished games. Components and systems belong in a [`GamePlugin`], which
+/// an extension adds with [`EditorRegistrar::register_plugin`].
 pub trait EditorExtension {
     fn name(&self) -> &str;
 
@@ -23,8 +20,7 @@ pub trait EditorExtension {
 pub struct EditorRegistrar<'a> {
     pub(crate) windows: &'a mut WindowRegistry,
     pub(crate) settings: &'a mut SettingsRegistry,
-    pub(crate) components: &'a mut ComponentRegistry,
-    pub(crate) schedule: &'a mut Schedule,
+    pub(crate) game: GameRegistrar<'a>,
 }
 
 impl EditorRegistrar<'_> {
@@ -46,26 +42,9 @@ impl EditorRegistrar<'_> {
         self.settings.register(page)
     }
 
-    /// Adds a type of component. It appears in the Inspector and is saved with
-    /// scenes.
-    ///
-    /// `id` is written to scene files, so it must be unique and stable; use a
-    /// prefix, e.g. `"my_plugin.health"`. `name` is shown to the user.
-    ///
-    /// Scripts can use the public fields of the component. Methods are made available
-    /// with [`ComponentBuilder::function`].
-    pub fn register_component<T: SceneComponent>(
-        &mut self,
-        id: &'static str,
-        name: &str,
-    ) -> Result<ComponentBuilder<'_, T>, RegistryError> {
-        self.components
-            .register(id, name)
-            .ok_or_else(|| RegistryError::DuplicateId(id.to_owned()))
-    }
-
-    /// The systems that run once per frame while the game is playing.
-    pub fn schedule(&mut self) -> &mut Schedule {
-        self.schedule
+    /// Adds components and systems. Finished games only have them if the plugin is also in the
+    /// list of `game_player`.
+    pub fn register_plugin(&mut self, plugin: &dyn GamePlugin) -> Result<(), RegistryError> {
+        plugin.register(&mut self.game)
     }
 }

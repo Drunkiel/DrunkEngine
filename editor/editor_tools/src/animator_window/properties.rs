@@ -7,8 +7,8 @@ use engine_editor::{
         AssetLibrary,
         animation::{
             BlendChild, BlendTree, Condition, ConditionMode, Interruption, Layer, LayerBlending,
-            Motion, Parameter, ParameterKind, State, StateId, Transition, TransitionSource,
-            TransitionTarget, TreeKind,
+            MachineId, Motion, Parameter, ParameterKind, State, StateId, TOP, Transition,
+            TransitionSource, TransitionTarget, TreeKind,
         },
     },
     engine_scene::animation::path_below,
@@ -27,6 +27,14 @@ impl AnimatorWindow {
         self.keep_selection_valid();
         let index = self.layer;
         match self.selection {
+            // The inside of a state machine is open.
+            Selection::Layer if self.machine != TOP => {
+                let layer = &mut self.data.layers[index];
+                if let Some(MachineAction::Select(chosen)) = machine(ui, layer, self.machine, false)
+                {
+                    self.selection = chosen;
+                }
+            }
             Selection::Layer => {
                 layer(ui, &mut self.data.layers[index], index == 0, scene);
             }
@@ -35,6 +43,14 @@ impl AnimatorWindow {
                 let layer = &mut self.data.layers[index];
                 if let Some(chosen) = state(ui, layer, id, &parameters, scene.assets()) {
                     self.selection = chosen;
+                }
+            }
+            Selection::Machine(id) => {
+                let layer = &mut self.data.layers[index];
+                match machine(ui, layer, id, true) {
+                    Some(MachineAction::Open) => self.open_machine(id),
+                    Some(MachineAction::Select(chosen)) => self.selection = chosen,
+                    None => {}
                 }
             }
             Selection::Transition(from, to, number) => {
@@ -62,7 +78,7 @@ impl AnimatorWindow {
             .collect();
         let Some(position) = positions.get(number).copied() else {
             // The arrow from Entry to the default state.
-            ui.weak("The layer starts with this state.");
+            ui.weak("It starts with this state.");
             return;
         };
         if positions.len() > 1 {
@@ -113,6 +129,8 @@ fn source_name(layer: &Layer, source: TransitionSource) -> String {
         TransitionSource::Entry => "Entry".to_owned(),
         TransitionSource::Any => "Any State".to_owned(),
         TransitionSource::State(id) => state_name(layer, id),
+        TransitionSource::MachineEntry(id) => format!("Entry of {}", machine_name(layer, id)),
+        TransitionSource::Machine(id) => format!("Exit of {}", machine_name(layer, id)),
     }
 }
 
@@ -120,6 +138,7 @@ fn target_name(layer: &Layer, target: TransitionTarget) -> String {
     match target {
         TransitionTarget::Exit => "Exit".to_owned(),
         TransitionTarget::State(id) => state_name(layer, id),
+        TransitionTarget::Machine(id) => machine_name(layer, id),
     }
 }
 
@@ -127,6 +146,48 @@ fn state_name(layer: &Layer, id: StateId) -> String {
     layer
         .state(id)
         .map_or_else(String::new, |state| state.name.clone())
+}
+
+fn machine_name(layer: &Layer, id: MachineId) -> String {
+    layer
+        .machine(id)
+        .map_or_else(String::new, |machine| machine.name.clone())
+}
+
+enum MachineAction {
+    Open,
+    Select(Selection),
+}
+
+fn machine(
+    ui: &mut Ui,
+    layer: &mut Layer,
+    id: MachineId,
+    can_be_opened: bool,
+) -> Option<MachineAction> {
+    let mut action = None;
+    let name = machine_name(layer, id);
+    theme::item_header(ui, icons::ANIMATOR, kind::ANIMATION, &name);
+    if let Some(machine) = layer.machine_mut(id) {
+        ui.push_id(("machine", id), |ui| {
+            text_row(ui, "Name", &mut machine.name, false)
+        });
+    }
+    if can_be_opened && ui.button("Open").clicked() {
+        action = Some(MachineAction::Open);
+    }
+    theme::group_title(ui, "After Its Exit");
+    let chosen = transition_list(ui, layer, TransitionSource::Machine(id));
+    match chosen {
+        Ok(chosen) => action = chosen.map(MachineAction::Select).or(action),
+        Err(()) => {
+            ui.weak(
+                "It goes on with the entry of what contains it. Right-click the state machine in \
+                 the graph to choose something else.",
+            );
+        }
+    }
+    action
 }
 
 const BLENDINGS: [(LayerBlending, &str); 2] = [
@@ -220,8 +281,20 @@ fn state(
     }
 
     theme::group_title(ui, "Transitions");
+    transition_list(ui, layer, TransitionSource::State(id)).unwrap_or_else(|()| {
+        ui.weak("Right-click the state in the graph to make one.");
+        None
+    })
+}
+
+/// The transitions from one source. Returns the one that the user has clicked, or an error if
+/// there are none.
+fn transition_list(
+    ui: &mut Ui,
+    layer: &Layer,
+    from: TransitionSource,
+) -> Result<Option<Selection>, ()> {
     let mut chosen = None;
-    let from = TransitionSource::State(id);
     let mut seen: Vec<TransitionTarget> = Vec::new();
     for transition in layer.transitions.iter().filter(|t| t.from == from) {
         let number = seen.iter().filter(|to| **to == transition.to).count();
@@ -239,10 +312,7 @@ fn state(
             chosen = Some(Selection::Transition(from, transition.to, number));
         }
     }
-    if seen.is_empty() {
-        ui.weak("Right-click the state in the graph to make one.");
-    }
-    chosen
+    if seen.is_empty() { Err(()) } else { Ok(chosen) }
 }
 
 fn motion(ui: &mut Ui, state: &mut State, parameters: &[Parameter], assets: &AssetLibrary) {
@@ -420,7 +490,7 @@ const ALL_KINDS: [ParameterKind; 4] = [
 ];
 
 fn transition_rows(ui: &mut Ui, transition: &mut Transition, parameters: &[Parameter]) {
-    if transition.from != TransitionSource::Entry {
+    if !transition.from.is_instant() {
         bool_row(ui, "Has Exit Time", &mut transition.has_exit_time, false);
         ui.add_enabled_ui(transition.has_exit_time, |ui| {
             let range = Some(&(0.0..=1000.0));
@@ -476,7 +546,7 @@ fn transition_rows(ui: &mut Ui, transition: &mut Transition, parameters: &[Param
     }
     if !transition.has_exit_time
         && transition.conditions.is_empty()
-        && transition.from != TransitionSource::Entry
+        && !transition.from.is_instant()
     {
         ui.add_space(theme::SPACE);
         let text = "This transition never happens. It needs a condition or an exit time.";

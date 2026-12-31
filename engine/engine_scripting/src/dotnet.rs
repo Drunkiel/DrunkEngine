@@ -38,6 +38,24 @@ pub fn find_root() -> Option<PathBuf> {
         .find(|root| root.join("host/fxr").is_dir())
 }
 
+/// The folder of the newest version whose name starts with `prefix`.
+#[allow(dead_code, reason = "the build script does not need it")]
+pub fn newest(folder: &Path, prefix: &str) -> Option<PathBuf> {
+    let versions = fs::read_dir(folder).ok()?;
+    let name = |path: &PathBuf| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    };
+    versions
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| name(path).is_some_and(|name| name.starts_with(prefix)))
+        .max_by_key(|path| {
+            let name = name(path).unwrap_or_default();
+            let numbers = name.split(['.', '-']).map(|part| part.parse().unwrap_or(0));
+            numbers.collect::<Vec<u32>>()
+        })
+}
+
 pub fn executable(root: &Path) -> PathBuf {
     root.join(format!("dotnet{EXE_SUFFIX}"))
 }

@@ -1,6 +1,5 @@
 use std::{
-    fs,
-    io::Cursor,
+    io::{BufReader, Cursor},
     path::PathBuf,
     sync::{
         Arc,
@@ -8,6 +7,7 @@ use std::{
     },
 };
 
+use engine_project::storage;
 use image::{DynamicImage, ImageFormat, ImageReader, RgbaImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 
@@ -252,14 +252,22 @@ impl Pixels {
 
 impl TextureAsset {
     /// Reads only the size of the image.
-    pub(crate) fn from_file(
+    pub fn from_file(
         id: AssetId,
         path: PathBuf,
         settings: TextureSettings,
     ) -> Result<Self, String> {
-        let reader = ImageReader::open(&path)
-            .and_then(ImageReader::with_guessed_format)
+        let file = storage::open(&path).map_err(|error| error.to_string())?;
+        let reader = ImageReader::new(BufReader::new(file));
+        let mut reader = reader
+            .with_guessed_format()
             .map_err(|error| error.to_string())?;
+        // The contents of TGA files do not tell what they are.
+        if reader.format().is_none()
+            && let Ok(format) = ImageFormat::from_path(&path)
+        {
+            reader.set_format(format);
+        }
         let size = read_size(reader)?;
         let name = path
             .file_stem()
@@ -322,7 +330,7 @@ impl TextureAsset {
         let bytes;
         let data: &[u8] = match &self.source {
             Source::File(path) => {
-                bytes = fs::read(path).map_err(|error| error.to_string())?;
+                bytes = storage::read(path).map_err(|error| error.to_string())?;
                 &bytes
             }
             Source::Embedded(bytes) => bytes,

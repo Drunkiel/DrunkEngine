@@ -3,6 +3,9 @@
 
 use std::{
     collections::VecDeque,
+    fs::{self, File},
+    io::{self, Write},
+    path::Path,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -122,6 +125,20 @@ impl LogBuffer {
     }
 }
 
+/// The file that messages are also written to, see [`write_to`].
+static FILE: Mutex<Option<File>> = Mutex::new(None);
+
+/// Also writes all further messages to a file, which is replaced. For finished games, whose
+/// players do not see any other output.
+pub fn write_to(path: &Path) -> io::Result<()> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let file = File::create(path)?;
+    *FILE.lock().unwrap_or_else(PoisonError::into_inner) = Some(file);
+    Ok(())
+}
+
 struct EngineLogger {
     buffer: LogBuffer,
 }
@@ -139,12 +156,17 @@ impl Log for EngineLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        eprintln!(
+        let line = format!(
             "[{}] {}: {}",
             record.level(),
             record.target(),
             record.args()
         );
+        eprintln!("{line}");
+        if let Some(file) = &mut *FILE.lock().unwrap_or_else(PoisonError::into_inner) {
+            // There is no other place to report a full disk to.
+            let _ = writeln!(file, "{line}");
+        }
         self.buffer.push(LogEntry::new(
             record.level(),
             record.target(),

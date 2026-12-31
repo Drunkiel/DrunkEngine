@@ -6,9 +6,11 @@ use bevy_ecs::{component::Component, entity::Entity, world::World};
 use glam::{Mat4, Vec2, Vec3, Vec4, vec2};
 
 use super::{
-    Canvas, CanvasScaler, ContentSizeFitter, FillDirection, GridConstraint, GridLayoutGroup,
-    HorizontalLayoutGroup, Image, LayoutElement, RectMask2D, RectTransform, RenderMode, Slider,
-    Text, TextAnchor, Toggle, VerticalLayoutGroup, events, text::TextSystem,
+    AspectMode, AspectRatioFitter, Canvas, CanvasScaler, ContentSizeFitter, Dropdown,
+    FillDirection, GridConstraint, GridLayoutGroup, HorizontalLayoutGroup, Image, InputField,
+    LayoutElement, Mask, RectMask2D, RectTransform, RenderMode, SafeArea, ScrollRect, Scrollbar,
+    Slider, Text, TextAnchor, Toggle, VerticalLayoutGroup, events,
+    text::{TextSystem, text_size},
 };
 use crate::{
     GameObject, ObjectId, Scene,
@@ -46,15 +48,48 @@ impl Element {
     }
 }
 
+/// Where the masks above an element let it be seen.
+#[derive(Clone, Debug, Default)]
+pub struct Clip {
+    /// An element is visible where the distance to all of these planes is not negative.
+    pub planes: Vec<Vec4>,
+    /// Planes whose distance is how opaque an element is, up to 1.
+    pub fades: Vec<Vec4>,
+    /// The element whose image is the mask, as an index in [`Layout::elements`].
+    pub mask: Option<usize>,
+}
+
+/// What a text shows instead of its own contents.
+#[derive(Clone, Debug)]
+pub(crate) struct TextOverride {
+    pub text: String,
+    pub field: Option<FieldView>,
+}
+
+/// How the text of an input field is shown.
+#[derive(Clone, Debug)]
+pub(crate) struct FieldView {
+    pub is_multi_line: bool,
+    /// How far the text is moved to the left and up.
+    pub scroll: Vec2,
+    /// The letter before which writing goes on, if that is shown.
+    pub caret: Option<usize>,
+    pub caret_width: f32,
+    pub caret_color: Color,
+    /// The first letter, and the one after the last.
+    pub selection: Option<(usize, usize)>,
+    pub selection_color: Color,
+}
+
 /// The visible elements of a canvas. Later ones are in front.
 #[derive(Debug, Default)]
 pub struct Layout {
     pub elements: Vec<Element>,
-    /// Planes for every combination of masks. An element is visible where the distance
-    /// to all of them is not negative. The first one is empty.
-    pub clips: Vec<Vec<Vec4>>,
+    /// One for every combination of masks. The first one is empty.
+    pub clips: Vec<Clip>,
     /// Colors that images get from buttons and other controls. White ones are left out.
     pub(crate) tints: HashMap<Entity, Color>,
+    pub(crate) texts: HashMap<Entity, TextOverride>,
 }
 
 impl Layout {
@@ -133,13 +168,19 @@ pub(crate) fn place_canvas(
         text,
         layout: Layout {
             elements: Vec::new(),
-            clips: vec![Vec::new()],
+            clips: vec![Clip::default()],
             tints: HashMap::new(),
+            texts: HashMap::new(),
         },
         anchors: Vec::new(),
         hidden: Vec::new(),
+        popups: events::popups(scene),
+        postponed: Vec::new(),
     };
     layouter.add(canvas, matrix, rect, 0);
+    while let Some((entity, matrix, rect)) = layouter.postponed.pop() {
+        layouter.add_child(entity, matrix, rect, None, 0);
+    }
     layouter.layout
 }
 
@@ -186,8 +227,12 @@ struct Layouter<'a> {
     layout: Layout,
     /// Anchors that a slider has set: the element, the axis, and both ends.
     anchors: Vec<(Entity, usize, f32, f32)>,
-    /// Elements that a toggle hides.
+    /// Elements that a control hides.
     hidden: Vec<Entity>,
+    /// Elements in front of all others, which masks do not hide.
+    popups: Vec<Entity>,
+    /// Those of them that are not placed yet, with their parents.
+    postponed: Vec<(Entity, Mat4, Rect)>,
 }
 
 impl Layouter<'_> {
@@ -196,23 +241,43 @@ impl Layouter<'_> {
     }
 
     fn add(&mut self, entity: Entity, matrix: Mat4, rect: Rect, clip: usize) {
+        let index = self.layout.elements.len();
+        let text = self.layout.texts.get(&entity);
+        let own_clip = if text.is_some_and(|text| text.field.is_some()) {
+            // What is written in a field stays within it. The caret can be at its edge.
+            self.add_mask(matrix, rect, -1.0, Vec2::ZERO, clip)
+        } else {
+            clip
+        };
         self.layout.elements.push(Element {
             entity,
             matrix,
             min: rect.min(),
             max: rect.min() + rect.size,
-            clip,
+            clip: own_clip,
         });
         self.add_controls(entity);
-        let clip = match self.get::<RectMask2D>(entity) {
-            Some(mask) => self.add_mask(matrix, rect, mask.padding, clip),
-            None => clip,
-        };
+        let mut clip = clip;
+        if let Some(mask) = self.get::<RectMask2D>(entity) {
+            let (padding, softness) = (mask.padding, mask.softness);
+            clip = self.add_mask(matrix, rect, padding, softness, clip);
+        }
+        if self.get::<Mask>(entity).is_some() && self.get::<Image>(entity).is_some() {
+            let new = self.add_mask(matrix, rect, 0.0, Vec2::ZERO, clip);
+            if new != clip {
+                self.layout.clips[new].mask = Some(index);
+            }
+            clip = new;
+        }
         let children = self.scene.children(entity);
         let slots = self.group_slots(entity, rect.size);
         for (index, child) in children.iter().enumerate() {
             let is_active = self.get::<GameObject>(*child).is_some_and(|o| o.active);
             if !is_active || self.hidden.contains(child) {
+                continue;
+            }
+            if self.popups.contains(child) {
+                self.postponed.push((*child, matrix, rect));
                 continue;
             }
             let slot = slots.as_ref().and_then(|slots| slots[index]);
@@ -265,6 +330,9 @@ impl Layouter<'_> {
                 size.y = self.preferred(entity, 1, Some(size.x));
             }
         }
+        if slot.is_none() {
+            self.fit(entity, parent.size, pivot, &mut size, &mut position);
+        }
         size = size.max(Vec2::ZERO);
         position += parent.min();
         let matrix = parent_matrix
@@ -276,7 +344,44 @@ impl Layouter<'_> {
         self.add(entity, matrix, Rect::new(pivot, size), clip);
     }
 
-    /// Lets sliders and toggles change the elements they refer to.
+    /// Changes the size, and the place of the pivot in the parent, to keep proportions or to
+    /// stay within the safe area.
+    fn fit(&self, entity: Entity, parent: Vec2, pivot: Vec2, size: &mut Vec2, position: &mut Vec2) {
+        if let Some(area) = self.get::<SafeArea>(entity) {
+            let margin = vec2(area.horizontal_margin, area.vertical_margin);
+            *size = parent * (Vec2::ONE - 2.0 * margin.clamp(Vec2::ZERO, Vec2::splat(0.49)));
+            if area.max_aspect_ratio > 0.0 {
+                size.x = size.x.min(size.y * area.max_aspect_ratio);
+            }
+            *position = parent / 2.0 + (pivot - 0.5) * *size;
+        }
+        let Some(fitter) = self.get::<AspectRatioFitter>(entity) else {
+            return;
+        };
+        let ratio = fitter.aspect_ratio.max(1e-3);
+        let covers = match fitter.aspect_mode {
+            AspectMode::None => return,
+            AspectMode::WidthControlsHeight => {
+                size.y = size.x / ratio;
+                return;
+            }
+            AspectMode::HeightControlsWidth => {
+                size.x = size.y * ratio;
+                return;
+            }
+            AspectMode::FitInParent => false,
+            AspectMode::EnvelopeParent => true,
+        };
+        let is_wider = parent.x > parent.y * ratio;
+        *size = if is_wider == covers {
+            vec2(parent.x, parent.x / ratio)
+        } else {
+            vec2(parent.y * ratio, parent.y)
+        };
+        *position = parent / 2.0 + (pivot - 0.5) * *size;
+    }
+
+    /// Lets controls change the elements they refer to.
     fn add_controls(&mut self, entity: Entity) {
         if let Some((graphic, color)) = events::tint(self.scene, entity)
             && color != Color::WHITE
@@ -304,6 +409,50 @@ impl Layouter<'_> {
             self.anchors
                 .extend(handle_rect.map(|entity| (entity, axis, handle, handle)));
         }
+        if let Some(scrollbar) = self.get::<Scrollbar>(entity)
+            && let Some(id) = scrollbar.handle_rect.get()
+        {
+            let axis = usize::from(scrollbar.direction.is_vertical());
+            let [start, end] = scrollbar.handle();
+            let handle = self.scene.entity(id);
+            self.anchors
+                .extend(handle.map(|entity| (entity, axis, start, end)));
+        }
+        if let Some(scroll) = self.get::<ScrollRect>(entity)
+            && scroll.auto_hide_scrollbars
+        {
+            for bar in [scroll.horizontal_scrollbar, scroll.vertical_scrollbar] {
+                let bar = bar.get().and_then(|id| self.scene.entity(id));
+                let is_full = |bar: &Entity| {
+                    self.get::<Scrollbar>(*bar)
+                        .is_some_and(|bar| bar.size > 0.999)
+                };
+                self.hidden.extend(bar.filter(is_full));
+            }
+        }
+        if let Some(field) = self.world.get::<InputField>(entity) {
+            let find = |id: Option<ObjectId>| id.and_then(|id| self.scene.entity(id));
+            if !field.text.is_empty() {
+                self.hidden.extend(find(field.placeholder.get()));
+            }
+            if let Some(text) = find(field.text_component.get()) {
+                let shown = TextOverride {
+                    text: field.displayed(),
+                    field: Some(events::field_view(self.scene, entity, field)),
+                };
+                self.layout.texts.insert(text, shown);
+            }
+        }
+        if let Some(dropdown) = self.get::<Dropdown>(entity)
+            && let Some(id) = dropdown.caption_text.get()
+            && let Some(caption) = self.scene.entity(id)
+        {
+            let shown = TextOverride {
+                text: dropdown.chosen().to_owned(),
+                field: None,
+            };
+            self.layout.texts.insert(caption, shown);
+        }
         if let Some(toggle) = self.get::<Toggle>(entity)
             && !toggle.is_on
             && let Some(id) = toggle.checkmark.get()
@@ -312,19 +461,30 @@ impl Layouter<'_> {
         }
     }
 
-    fn add_mask(&mut self, matrix: Mat4, rect: Rect, padding: f32, clip: usize) -> usize {
+    fn add_mask(
+        &mut self,
+        matrix: Mat4,
+        rect: Rect,
+        padding: f32,
+        softness: Vec2,
+        clip: usize,
+    ) -> usize {
         let inverse = matrix.inverse();
         if !inverse.is_finite() {
             return clip;
         }
         let min = rect.min() + padding;
         let max = rect.min() + rect.size - padding;
-        let mut planes = self.layout.clips[clip].clone();
+        let mut clip = self.layout.clips[clip].clone();
         for (axis, row) in [inverse.row(0), inverse.row(1)].into_iter().enumerate() {
-            planes.push(row - Vec4::W * min[axis]);
-            planes.push(Vec4::W * max[axis] - row);
+            for plane in [row - Vec4::W * min[axis], Vec4::W * max[axis] - row] {
+                clip.planes.push(plane);
+                if softness[axis] > 0.0 {
+                    clip.fades.push(plane / softness[axis]);
+                }
+            }
         }
-        self.layout.clips.push(planes);
+        self.layout.clips.push(clip);
         self.layout.clips.len() - 1
     }
 
@@ -357,14 +517,12 @@ impl Layouter<'_> {
                 + (count - 1.0).max(0.0) * grid.spacing[axis]
                 + padding;
         }
-        if let Some(text) = self.world.get::<Text>(entity)
-            && let Some(font) = self.assets.font(text.font.0)
-        {
-            let width = width.filter(|_| text.wrap && axis == 1);
-            let layout =
-                self.text
-                    .layout(font, &text.text, text.font_size, text.line_spacing, width);
-            return layout.size[axis];
+        if let Some(text) = self.world.get::<Text>(entity) {
+            let width = width.filter(|_| axis == 1);
+            let shown = self.layout.texts.get(&entity);
+            let is_rich = text.rich_text && shown.is_none_or(|shown| shown.field.is_none());
+            let shown = shown.map_or(&text.text, |shown| &shown.text);
+            return text_size(self.text, self.assets, text, shown, is_rich, width)[axis];
         }
         let sprite = self
             .get::<Image>(entity)
@@ -808,6 +966,53 @@ mod tests {
     }
 
     #[test]
+    fn proportions_and_safe_areas_are_kept() {
+        let mut ui = Ui::new();
+        let id = ui.add(ui.canvas, RectTransform::with_size(200.0, 10.0));
+        let mut corners = |aspect_mode| {
+            ui.insert(
+                id,
+                AspectRatioFitter {
+                    aspect_mode,
+                    aspect_ratio: 2.0,
+                },
+            );
+            ui.corners(id)
+        };
+        let expected = [300.0, 250.0, 500.0, 350.0];
+        assert_eq!(corners(AspectMode::WidthControlsHeight), expected);
+        let expected = [0.0, 100.0, 800.0, 500.0];
+        assert_eq!(corners(AspectMode::FitInParent), expected);
+        let expected = [-200.0, 0.0, 1000.0, 600.0];
+        assert_eq!(corners(AspectMode::EnvelopeParent), expected);
+
+        let area = ui.add(ui.canvas, RectTransform::default());
+        ui.insert(
+            area,
+            SafeArea {
+                horizontal_margin: 0.0,
+                vertical_margin: 0.1,
+                max_aspect_ratio: 1.0,
+            },
+        );
+        assert_eq!(ui.corners(area), [160.0, 60.0, 640.0, 540.0]);
+    }
+
+    #[test]
+    fn scales_fit_or_cover_the_reference() {
+        let mut scaler = CanvasScaler {
+            ui_scale_mode: super::super::ScaleMode::ScaleWithScreenSize,
+            reference_resolution: vec2(400.0, 100.0),
+            screen_match_mode: super::super::ScreenMatchMode::Expand,
+            ..Default::default()
+        };
+        assert_eq!(screen_matrix(Some(&scaler), SCREEN).0, vec2(400.0, 300.0));
+        scaler.screen_match_mode = super::super::ScreenMatchMode::Shrink;
+        let (size, _) = screen_matrix(Some(&scaler), SCREEN);
+        assert!((size - vec2(133.333, 100.0)).length() < 0.01);
+    }
+
+    #[test]
     fn masks_add_planes() {
         let mut ui = Ui::new();
         let mask = ui.add(ui.canvas, RectTransform::with_size(100.0, 100.0));
@@ -816,7 +1021,7 @@ mod tests {
         let layout = ui.layout();
         let clip = |id| layout.get(ui.scene.entity(id).unwrap()).unwrap().clip;
         assert_eq!(clip(mask), 0);
-        let planes = &layout.clips[clip(inside)];
+        let planes = &layout.clips[clip(inside)].planes;
         let is_visible = |x: f32, y: f32| {
             let point = glam::vec4(x, y, 0.0, 1.0);
             planes.iter().all(|plane| plane.dot(point) >= 0.0)

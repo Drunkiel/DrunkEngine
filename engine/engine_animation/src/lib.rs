@@ -8,15 +8,23 @@
 mod animators;
 mod binding;
 mod functions;
+mod ik;
 mod instance;
 mod pose;
+mod prepare;
 mod preview;
+mod retarget;
+mod root;
 
-pub use animators::{AnimationOutput, Animators, EventMessage, ScriptDefaults};
+pub use animators::{AnimationOutput, Animators, EventMessage, ObjectMotion, ScriptDefaults};
 pub use binding::ScriptValue;
 pub use functions::{StateChange, register_functions};
+pub use ik::{FindGround, GroundQuery, Ik};
 pub use instance::{LayerStatus, StateInfo, StateStatus, name_hash};
 pub use preview::ClipPreview;
+pub use root::RootMotion;
 
+#[cfg(test)]
+mod humanoid_tests;
 #[cfg(test)]
 mod tests;

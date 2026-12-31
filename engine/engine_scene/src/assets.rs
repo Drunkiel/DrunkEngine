@@ -198,6 +198,11 @@ pub struct InputActionsReference(pub AssetId);
 #[reflect(Default)]
 pub struct ControllerReference(pub AssetId);
 
+/// A field of a component that refers to a model whose bones are those of a person. 0 for none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Reflect)]
+#[reflect(Default)]
+pub struct AvatarReference(pub AssetId);
+
 /// The names of the sorting layers of the project. Later ones are in front.
 #[derive(Resource, Clone, Debug, Default, PartialEq)]
 pub struct SortingLayers(pub Vec<String>);

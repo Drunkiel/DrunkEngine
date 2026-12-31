@@ -85,7 +85,7 @@ impl SceneEditor {
     /// The preset that the project has for new components of a kind on an object.
     fn default_preset(&self, id: ObjectId, target: &str) -> Option<(PresetData, bool)> {
         let name = &self.scene.object(id)?.name;
-        let (preset, has_filter) = self.settings.presets.find(target, name)?;
+        let (preset, has_filter) = self.game.settings().presets.find(target, name)?;
         let preset = self.assets().preset(preset)?;
         // The file may have been replaced by one for something else.
         (preset.data.target == target).then(|| (preset.data.clone(), has_filter))
@@ -132,7 +132,7 @@ impl SceneEditor {
     /// What the template has set stays, such as the image of a button, unless the filter of
     /// a preset chose the object by its name.
     pub(crate) fn use_default_presets(&mut self, root: ObjectId) {
-        if self.settings.presets.defaults.is_empty() {
+        if self.game.settings().presets.defaults.is_empty() {
             return;
         }
         for id in self.scene.descendants(Some(root)) {
@@ -158,7 +158,7 @@ impl SceneEditor {
         let presets = [IMPORT_TEXTURE, IMPORT_MODEL]
             .into_iter()
             .filter_map(|target| {
-                let (preset, _) = self.settings.presets.find(target, "")?;
+                let (preset, _) = self.game.settings().presets.find(target, "")?;
                 let preset = self.assets().preset(preset)?;
                 (preset.data.target == target).then_some(&preset.data)
             });

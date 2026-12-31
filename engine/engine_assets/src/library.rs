@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs,
     hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
     sync::{
@@ -10,16 +9,19 @@ use std::{
     time::SystemTime,
 };
 
-use engine_project::{ProjectError, assets, read_json, write_json};
+use engine_project::{ProjectError, assets, read_json, storage, write_json};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     AssetId, AudioClipAsset, FIRST_PROJECT_ID, MaterialAsset, MaterialData, ModelAsset,
     ModelSettings, PresetAsset, PresetData, SpriteView, TextureAsset, TextureReference,
     TextureSettings,
-    animation::{AnimationClip, ClipAsset, ClipReference, ControllerAsset, ControllerData},
+    animation::{
+        AnimationClip, AnimationType, Avatar, ClipAsset, ClipReference, ControllerAsset,
+        ControllerData,
+    },
     builtin,
-    font::FontAsset,
+    font::{FontAsset, FontSettings},
     mesh::{BUILTIN_MESHES, MeshAsset, PrimitiveMesh},
     model::{ImageSource, MODEL_EXTENSIONS},
     preset::{IMPORT_MODEL, IMPORT_TEXTURE},
@@ -123,6 +125,8 @@ pub struct ImportSettings {
     pub texture: Option<TextureSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<FontSettings>,
 }
 
 impl ImportSettings {
@@ -149,6 +153,8 @@ impl ImportSettings {
         Self {
             texture: self.texture.clone().filter(|_| is_image(path)),
             model: self.model.clone().filter(|_| is_model(path)),
+            // Refers to other fonts, so there is nothing that fits all.
+            font: None,
         }
     }
 }
@@ -193,11 +199,11 @@ pub struct AssetLibrary {
 impl Default for AssetLibrary {
     fn default() -> Self {
         let textures = builtin::textures().map(|texture| (texture.id, Arc::new(texture)));
-        let font = FontAsset::builtin().map(|font| (font.id, Arc::new(font)));
+        let fonts = FontAsset::builtin().map(|font| (font.id, Arc::new(font)));
         Self {
             root: None,
             textures: textures.into(),
-            fonts: font.into_iter().collect(),
+            fonts: fonts.collect(),
             input_actions: HashMap::new(),
             models: HashMap::new(),
             materials: HashMap::new(),
@@ -253,19 +259,36 @@ impl AssetLibrary {
         self.textures.get(&texture)?.sprite(sprite)
     }
 
+    /// The person that a model is: its own avatar, or that of the model that it refers to.
+    /// `None` for models that are no persons.
+    pub fn avatar(&self, model: AssetId) -> Option<Arc<Avatar>> {
+        let model = self.models.get(&model)?;
+        if model.settings.animation_type != AnimationType::Humanoid {
+            return None;
+        }
+        let source = model.settings.avatar.source;
+        let model = self.models.get(&source).unwrap_or(model);
+        model.own_avatar()?.ok().cloned()
+    }
+
     /// The font with this id, or that of the engine.
     pub fn font(&self, id: AssetId) -> Option<&Arc<FontAsset>> {
         self.fonts.get(&id).or_else(|| self.fonts.get(&0))
+    }
+
+    /// The font at a path.
+    pub fn font_at(&self, path: &Path) -> Option<&Arc<FontAsset>> {
+        self.fonts.get(&self.files.get(path)?.id)
     }
 
     pub fn has_font(&self, id: AssetId) -> bool {
         self.fonts.contains_key(&id)
     }
 
-    /// All fonts sorted by name. That of the engine has the id 0.
+    /// All fonts sorted by name, those of the engine first.
     pub fn fonts(&self) -> Vec<&Arc<FontAsset>> {
         let mut fonts: Vec<_> = self.fonts.values().collect();
-        fonts.sort_by_key(|font| (font.id != 0, &font.name));
+        fonts.sort_by_key(|font| (font.path().is_some(), &font.name));
         fonts
     }
 
@@ -532,6 +555,19 @@ impl AssetLibrary {
         self.set_settings(path, settings)
     }
 
+    /// Changes which fonts belong to a font, and saves that.
+    pub fn set_font_settings(
+        &mut self,
+        path: &Path,
+        settings: FontSettings,
+    ) -> Result<(), ProjectError> {
+        let settings = ImportSettings {
+            font: Some(settings),
+            ..Default::default()
+        };
+        self.set_settings(path, settings)
+    }
+
     fn set_settings(&mut self, path: &Path, settings: ImportSettings) -> Result<(), ProjectError> {
         let Some(id) = self.id_at(path) else {
             return Ok(());
@@ -724,7 +760,7 @@ impl AssetLibrary {
         } else if is_prefab(path) {
             static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
-            fs::read_to_string(path)
+            storage::read_to_string(path)
                 .map_err(|error| error.to_string())
                 .map(|text| {
                     let prefab = PrefabAsset {
@@ -770,7 +806,7 @@ impl AssetLibrary {
                 })
         } else if is_input_actions(path) {
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
-            fs::read_to_string(path)
+            storage::read_to_string(path)
                 .map_err(|error| error.to_string())
                 .map(|text| {
                     let asset = InputActionsAsset {
@@ -782,10 +818,10 @@ impl AssetLibrary {
                     self.input_actions.insert(id, Arc::new(asset));
                 })
         } else {
-            let name = path.file_stem().unwrap_or_default().to_string_lossy();
-            fs::read(path)
+            let settings = settings.font.unwrap_or_default();
+            storage::read(path)
                 .map_err(|error| error.to_string())
-                .and_then(|data| FontAsset::new(id, name.into_owned(), data))
+                .and_then(|data| FontAsset::new(id, path, data, settings))
                 .map(|font| {
                     self.fonts.insert(id, Arc::new(font));
                 })
@@ -810,22 +846,15 @@ fn file_stem(path: &Path) -> String {
 }
 
 fn file_times(path: &Path) -> FileTimes {
-    [path.to_owned(), assets::meta_path(path)].map(|path| fs::metadata(path).ok()?.modified().ok())
+    [
+        storage::modified(path),
+        storage::modified(&assets::meta_path(path)),
+    ]
 }
 
 fn find_files(folder: &Path, files: &mut BTreeMap<PathBuf, FileTimes>) {
-    let Ok(entries) = fs::read_dir(folder) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if entry.file_name().to_string_lossy().starts_with('.') {
-            continue;
-        }
-        // Not through links, which could form a loop.
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            find_files(&path, files);
-        } else if is_asset(&path) {
+    for path in storage::files_in(folder) {
+        if is_asset(&path) {
             let times = file_times(&path);
             files.insert(path, times);
         }
@@ -842,12 +871,31 @@ fn new_id(path: &Path) -> AssetId {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicU32;
+    use std::{fs, sync::atomic::AtomicU32};
 
     use image::{Rgba, RgbaImage};
 
     use super::*;
     use crate::{SpriteData, SpriteMode, SpriteRect};
+
+    #[test]
+    fn fonts_remember_their_variants() {
+        let folder = TestFolder::new();
+        let path = folder.0.join("Title.ttf");
+        fs::write(&path, crate::DEFAULT_FONT).unwrap();
+        let mut library = AssetLibrary::open(folder.0.clone());
+        let font = library.font_at(&path).unwrap();
+        assert_eq!(font.settings, FontSettings::default());
+        let settings = FontSettings {
+            bold: Some(crate::INTER_BOLD),
+            italic: None,
+            fallbacks: vec![crate::INTER],
+        };
+        library.set_font_settings(&path, settings.clone()).unwrap();
+        assert_eq!(library.font_at(&path).unwrap().settings, settings);
+        let library = AssetLibrary::open(folder.0.clone());
+        assert_eq!(library.font_at(&path).unwrap().settings, settings);
+    }
 
     struct TestFolder(PathBuf);
 

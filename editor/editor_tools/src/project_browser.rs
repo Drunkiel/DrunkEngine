@@ -707,6 +707,7 @@ impl ProjectBrowser {
                         || is_prefab(path)
                         || is_clip(path)
                         || is_audio(path)
+                        || is_font(path)
                         || is_controller(path)
                         || is_preset(path)
                         || ctx.scene().assets().texture_at(path).is_some()
@@ -748,7 +749,11 @@ impl ProjectBrowser {
                 } else if is_clip(&path) {
                     ctx.scene_mut().select_asset(Some(path));
                     ctx.open_window(ANIMATION_ID);
-                } else if is_material(&path) || is_preset(&path) || is_audio(&path) {
+                } else if is_material(&path)
+                    || is_preset(&path)
+                    || is_audio(&path)
+                    || is_font(&path)
+                {
                     // The Inspector is where they are edited.
                     ctx.scene_mut().select_asset(Some(path));
                 } else {

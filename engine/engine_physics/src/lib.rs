@@ -16,6 +16,7 @@ mod functions;
 mod joints;
 mod physics;
 mod queries;
+mod root_motion;
 mod shapes;
 mod sync;
 mod two_d;
@@ -24,6 +25,7 @@ pub use config::PhysicsConfig;
 pub use events::{CollisionMessage, MessageKind, Messages};
 pub use physics::Physics;
 pub use queries::{QueryOptions, RayHit};
+pub use root_motion::Movement;
 pub use two_d::{Physics2D, Physics2DConfig, QueryOptions2D, QueryShape2D};
 
 use engine_scene::ComponentRegistry;

@@ -171,6 +171,15 @@ impl Audio {
         }
     }
 
+    /// Ends all sounds of the objects, for example because another scene is opened. What scripts
+    /// have changed stays.
+    pub fn stop_sounds(world: &mut World) {
+        if let Some(mut audio) = world.get_resource_mut::<Self>() {
+            audio.sources.clear();
+            audio.mixer.lock().stop_game();
+        }
+    }
+
     pub fn set_volume(&mut self, volume: f32) {
         self.volume = volume;
     }

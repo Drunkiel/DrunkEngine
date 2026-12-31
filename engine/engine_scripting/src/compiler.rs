@@ -108,10 +108,29 @@ impl ScriptProject {
 
     /// Takes seconds, so it should not run on the main thread.
     pub fn build(&self) -> Result<BuildResult, String> {
+        self.run_build(&[])
+    }
+
+    /// Compiles the scripts for a finished game to a folder. [`write_files`](Self::write_files)
+    /// must have run before. Does not disturb the editor, which may compile at the same time.
+    pub fn build_game(&self, output: &Path, development: bool) -> Result<BuildResult, String> {
+        // MSBuild needs the slashes at the end.
+        let folder = |path: &Path| format!("{}/", path.display());
+        let objects = self.root.join(LIBRARY_FOLDER).join("GameBuild/obj");
+        let configuration = if development { "Debug" } else { "Release" };
+        self.run_build(&[
+            format!("-p:Configuration={configuration}"),
+            format!("-p:OutputPath={}", folder(output)),
+            format!("-p:BaseIntermediateOutputPath={}", folder(&objects)),
+        ])
+    }
+
+    fn run_build(&self, arguments: &[String]) -> Result<BuildResult, String> {
         let dotnet = dotnet::find_root().ok_or("the .NET SDK was not found")?;
         let output = dotnet::command(&dotnet)
             .arg("build")
             .arg(self.root.join(PROJECT_FILE))
+            .args(arguments)
             .args(["--nologo", "-v:quiet", "-clp:NoSummary"])
             .current_dir(&self.root)
             .output()
@@ -155,6 +174,49 @@ impl ScriptProject {
             text: format!("{place}: {text}"),
         })
     }
+}
+
+/// Copies the C# part of the engine to a finished game.
+pub fn write_engine_files(folder: &Path, development: bool) -> io::Result<()> {
+    for (name, content) in managed::FILES {
+        let is_needed = development || !(name.ends_with(".pdb") || name.ends_with(".xml"));
+        if is_needed {
+            write_if_different(&folder.join(name), content)?;
+        }
+    }
+    Ok(())
+}
+
+/// The files of the installed .NET that a finished game needs, and their paths in a folder that
+/// [`Scripting::open_compiled`](crate::Scripting::open_compiled) can use.
+pub fn dotnet_files() -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    const FRAMEWORK: &str = "shared/Microsoft.NETCore.App";
+    let root = dotnet::find_root().ok_or("the .NET SDK was not found")?;
+    let major = managed::TARGET_FRAMEWORK.trim_start_matches("net");
+    let major = major.split('.').next().unwrap_or_default();
+    let mut files = Vec::new();
+    for folder in ["host/fxr", FRAMEWORK] {
+        let version = dotnet::newest(&root.join(folder), &format!("{major}."));
+        let version = version.ok_or_else(|| {
+            format!(
+                "{} has no version {major} of .NET",
+                root.join(folder).display()
+            )
+        })?;
+        let entries = fs::read_dir(&version).map_err(|error| error.to_string())?;
+        for entry in entries.flatten().filter(|entry| entry.path().is_file()) {
+            let path = entry.path();
+            let name = path.strip_prefix(&root).unwrap_or(&path).to_owned();
+            files.push((path, name));
+        }
+    }
+    for name in ["LICENSE.txt", "ThirdPartyNotices.txt"] {
+        let path = root.join(name);
+        if path.is_file() {
+            files.push((path, name.into()));
+        }
+    }
+    Ok(files)
 }
 
 fn collect_sources(folder: &Path, files: &mut Vec<SourceFile>) {

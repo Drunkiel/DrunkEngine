@@ -1,202 +1,204 @@
-use egui::{Event, Key, PointerButton, Rect, Response, Sense, Ui};
+use egui::{ComboBox, DragValue, Pos2, Rect, Sense, Ui, vec2};
 use engine_editor::{
     EditorContext, EditorWindow, PlayState,
-    engine_input::{InputFrame, KeySet, key_number},
+    engine_game::InputReader,
     engine_scene::{glam::Vec2, render},
     theme::{self, icons},
 };
 
+/// Pictures with more pixels on a side would only cost memory.
+const MAX_SIDE: u32 = 7680;
+
+/// The size of the screen that the game is shown for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Resolution {
+    /// That of the window.
+    #[default]
+    Free,
+    /// As large as possible with these proportions.
+    Aspect(u32, u32),
+    /// Exactly this many pixels, which are shown smaller if there is not enough space.
+    Pixels(u32, u32),
+}
+
+const RESOLUTIONS: [Resolution; 13] = [
+    Resolution::Free,
+    Resolution::Aspect(16, 9),
+    Resolution::Aspect(16, 10),
+    Resolution::Aspect(21, 9),
+    Resolution::Aspect(4, 3),
+    Resolution::Aspect(9, 16),
+    Resolution::Pixels(1280, 720),
+    Resolution::Pixels(1280, 800),
+    Resolution::Pixels(1366, 768),
+    Resolution::Pixels(1920, 1080),
+    Resolution::Pixels(2560, 1440),
+    Resolution::Pixels(3440, 1440),
+    Resolution::Pixels(3840, 2160),
+];
+
+impl Resolution {
+    fn name(self) -> String {
+        match self {
+            Self::Free => "Free Aspect".to_owned(),
+            Self::Aspect(width, height) => format!("{width}:{height}"),
+            Self::Pixels(width, height) => format!("{width}x{height}"),
+        }
+    }
+
+    /// The part of `area` with the picture, and the number of its pixels.
+    fn place(self, area: Rect, pixels_per_point: f32) -> (Rect, Vec2) {
+        let to_pixels = |size: egui::Vec2| {
+            let size = (size * pixels_per_point).round();
+            Vec2::new(size.x, size.y).max(Vec2::ONE)
+        };
+        let (width, height) = match self {
+            Self::Free => return (area, to_pixels(area.size())),
+            Self::Aspect(width, height) | Self::Pixels(width, height) => {
+                (width.max(1) as f32, height.max(1) as f32)
+            }
+        };
+        let mut scale = (area.width() / width).min(area.height() / height);
+        if matches!(self, Self::Pixels(..)) {
+            // Larger pixels would not show more.
+            scale = scale.min(1.0 / pixels_per_point);
+        }
+        let mut size = vec2(width, height) * scale;
+        if matches!(self, Self::Aspect(..)) {
+            size = (size * pixels_per_point).round() / pixels_per_point;
+        }
+        // On whole pixels, so that the picture stays sharp.
+        let corner = (area.center() - size / 2.0).to_vec2() * pixels_per_point;
+        let corner = corner.round() / pixels_per_point;
+        let rect = Rect::from_min_size(Pos2::ZERO + corner, size);
+        let pixels = match self {
+            Self::Pixels(..) => Vec2::new(width, height),
+            _ => to_pixels(size),
+        };
+        (rect, pixels)
+    }
+}
+
 /// Shows the scene through the camera of the game, and passes keyboard and mouse to
 /// the game.
-#[derive(Default)]
 pub struct GameView {
-    /// Keys of the previous frame.
-    held: KeySet,
+    input: InputReader,
+    resolution: Resolution,
+    /// What the user enters as another size.
+    custom: [u32; 2],
+    /// The size of the picture in the window as a part of its real one.
+    scale: f32,
+}
+
+impl Default for GameView {
+    fn default() -> Self {
+        Self {
+            input: InputReader::default(),
+            resolution: Resolution::default(),
+            custom: [1920, 1080],
+            scale: 1.0,
+        }
+    }
 }
 
 impl EditorWindow for GameView {
+    fn toolbar(&mut self, ui: &mut Ui, ctx: &mut EditorContext<'_>) {
+        let button = ComboBox::from_id_salt("resolution")
+            .selected_text(self.resolution.name())
+            .width(110.0)
+            .height(440.0)
+            .show_ui(ui, |ui| {
+                for resolution in RESOLUTIONS {
+                    ui.selectable_value(&mut self.resolution, resolution, resolution.name());
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    for side in &mut self.custom {
+                        ui.add(DragValue::new(side).range(16..=MAX_SIDE).speed(2));
+                    }
+                    if ui.button("Use").clicked() {
+                        let [width, height] = self.custom;
+                        self.resolution = Resolution::Pixels(width, height);
+                        ui.close();
+                    }
+                });
+            });
+        button
+            .response
+            .on_hover_text("The size of the screen that the game is shown for");
+        let size = ctx.scene().screen_size();
+        let mut text = format!("{}x{}", size.x, size.y);
+        if self.scale < 0.995 {
+            text = format!("{text}, shown at {:.0}%", self.scale * 100.0);
+        }
+        ui.weak(text);
+    }
+
     fn ui(&mut self, ui: &mut Ui, ctx: &mut EditorContext<'_>) {
-        let rect = ui.available_rect_before_wrap();
-        if !rect.is_positive() {
+        let area = ui.available_rect_before_wrap();
+        if !area.is_positive() {
             return;
         }
-        let response = ui.allocate_rect(rect, Sense::click_and_drag());
+        let pixels_per_point = ui.ctx().pixels_per_point();
+        let (rect, screen) = self.resolution.place(area, pixels_per_point);
+        self.scale = rect.width() * pixels_per_point / screen.x;
+        let response = ui.allocate_rect(area, Sense::click_and_drag());
         if ctx.scene().play_state() == PlayState::Playing && ctx.is_focused() {
-            let input = self.read_input(ui, rect, &response);
-            ctx.scene_mut().scripting_mut().input.add(input);
+            let is_inside = response
+                .hover_pos()
+                .is_some_and(|pointer| rect.contains(pointer));
+            let is_over = is_inside || response.dragged();
+            let input = self.input.read(ui, rect, screen, is_over);
+            ctx.scene_mut().add_input(input);
+            if let Some(text) = ctx.scene_mut().take_copied_text() {
+                ui.ctx().copy_text(text);
+            }
         } else if ctx.scene().scripting().input.is_focused() {
-            self.held = KeySet::default();
-            ctx.scene_mut().scripting_mut().input.release_all();
+            self.input = InputReader::default();
+            ctx.scene_mut().release_input();
         }
-        let size = (rect.size() * ui.ctx().pixels_per_point()).round();
-        let screen = Vec2::new(size.x, size.y);
         ctx.scene_mut().set_screen_size(screen);
         match render::game_view(ctx.scene().scene(), screen) {
-            Some(view) => ctx.show_scene(ui, rect, view),
+            Some(view) => {
+                let size = [screen.x as u32, screen.y as u32];
+                let shape = ctx.scaled_scene_shape(rect, size, view);
+                ui.painter().add(shape);
+            }
             None => {
-                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
                 theme::empty_state(&mut ui, icons::CAMERA, "The scene has no active camera.");
             }
         }
     }
 }
 
-impl GameView {
-    fn read_input(&mut self, ui: &Ui, rect: Rect, response: &Response) -> InputFrame {
-        // Otherwise keys such as Space would also press the focused button.
-        ui.memory_mut(|memory| {
-            if let Some(focused) = memory.focused() {
-                memory.surrender_focus(focused);
-            }
-        });
-        let scale = ui.ctx().pixels_per_point();
-        let is_over = response.contains_pointer() || response.dragged();
-        ui.input(|input| {
-            let mut held = KeySet::default();
-            let mut pressed = KeySet::default();
-            let mut released = KeySet::default();
-            let add = |set: &mut KeySet, name: &str| {
-                if let Some(key) = key_number(name) {
-                    set.insert(key);
-                }
-            };
-            for key in &input.keys_down {
-                add(&mut held, key_name(*key));
-            }
-            for event in &input.events {
-                if let Event::Key {
-                    key,
-                    pressed: is_pressed,
-                    repeat: false,
-                    ..
-                } = event
-                {
-                    let set = if *is_pressed {
-                        &mut pressed
-                    } else {
-                        &mut released
-                    };
-                    add(set, key_name(*key));
-                }
-            }
-            // egui does not tell left and right apart, and has no events for these.
-            let modifiers = [
-                ("LeftShift", input.modifiers.shift),
-                ("LeftControl", input.modifiers.ctrl),
-                ("LeftAlt", input.modifiers.alt),
-            ];
-            let buttons = [
-                ("Mouse0", PointerButton::Primary),
-                ("Mouse1", PointerButton::Secondary),
-                ("Mouse2", PointerButton::Middle),
-            ]
-            .map(|(name, button)| (name, is_over && input.pointer.button_down(button)));
-            for (name, is_held) in modifiers.into_iter().chain(buttons) {
-                let Some(key) = key_number(name) else {
-                    continue;
-                };
-                if is_held {
-                    held.insert(key);
-                }
-                match (self.held.contains(key), is_held) {
-                    (false, true) => pressed.insert(key),
-                    (true, false) => released.insert(key),
-                    _ => {}
-                }
-            }
-            self.held = held;
-
-            let mouse = input.pointer.latest_pos().unwrap_or(rect.left_bottom());
-            let scroll = if is_over {
-                // In steps of the wheel, as scripts expect it.
-                input.smooth_scroll_delta / 40.0
-            } else {
-                egui::Vec2::ZERO
-            };
-            InputFrame {
-                held,
-                pressed,
-                released,
-                mouse: [
-                    (mouse.x - rect.left()) * scale,
-                    (rect.bottom() - mouse.y) * scale,
-                ],
-                scroll: [scroll.x, scroll.y],
-                screen: [rect.width() * scale, rect.height() * scale],
-                is_mouse_inside: is_over,
-            }
-        })
-    }
-}
-
-/// The name of a key in the `KeyCode` enum of C#. Empty for keys that it lacks.
-pub fn key_name(key: Key) -> &'static str {
-    match key {
-        Key::Num0 => "Alpha0",
-        Key::Num1 => "Alpha1",
-        Key::Num2 => "Alpha2",
-        Key::Num3 => "Alpha3",
-        Key::Num4 => "Alpha4",
-        Key::Num5 => "Alpha5",
-        Key::Num6 => "Alpha6",
-        Key::Num7 => "Alpha7",
-        Key::Num8 => "Alpha8",
-        Key::Num9 => "Alpha9",
-        Key::ArrowUp => "UpArrow",
-        Key::ArrowDown => "DownArrow",
-        Key::ArrowLeft => "LeftArrow",
-        Key::ArrowRight => "RightArrow",
-        Key::Enter => "Return",
-        Key::OpenBracket => "LeftBracket",
-        Key::CloseBracket => "RightBracket",
-        Key::Backslash => "Backslash",
-        Key::Backtick => "BackQuote",
-        // Letters, function keys and the rest have the same names.
-        _ => key.name(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use egui::pos2;
+
     use super::*;
 
     #[test]
-    fn common_keys_are_known() {
-        for key in [
-            Key::A,
-            Key::Z,
-            Key::Num0,
-            Key::Num9,
-            Key::F1,
-            Key::F12,
-            Key::Space,
-            Key::Enter,
-            Key::Escape,
-            Key::Tab,
-            Key::Backspace,
-            Key::Delete,
-            Key::Insert,
-            Key::Home,
-            Key::End,
-            Key::PageUp,
-            Key::PageDown,
-            Key::ArrowUp,
-            Key::ArrowDown,
-            Key::ArrowLeft,
-            Key::ArrowRight,
-            Key::Minus,
-            Key::Equals,
-            Key::OpenBracket,
-            Key::CloseBracket,
-            Key::Backslash,
-            Key::Semicolon,
-            Key::Quote,
-            Key::Comma,
-            Key::Period,
-            Key::Slash,
-            Key::Backtick,
-        ] {
-            assert!(key_number(key_name(key)).is_some(), "{key:?}");
-        }
+    fn pictures_keep_their_proportions() {
+        let area = Rect::from_min_size(pos2(10.0, 20.0), vec2(800.0, 400.0));
+        let place = |resolution: Resolution, scale| resolution.place(area, scale);
+        assert_eq!(
+            place(Resolution::Free, 2.0),
+            (area, Vec2::new(1600.0, 800.0))
+        );
+        let (rect, pixels) = place(Resolution::Aspect(1, 1), 1.0);
+        assert_eq!(
+            rect,
+            Rect::from_min_size(pos2(210.0, 20.0), vec2(400.0, 400.0))
+        );
+        assert_eq!(pixels, Vec2::splat(400.0));
+        // Large pictures are shown smaller, small ones are not enlarged.
+        let (rect, pixels) = place(Resolution::Pixels(3200, 800), 1.0);
+        assert_eq!(
+            (rect.size(), pixels),
+            (vec2(800.0, 200.0), Vec2::new(3200.0, 800.0))
+        );
+        let (rect, _) = place(Resolution::Pixels(200, 100), 2.0);
+        assert_eq!(rect.size(), vec2(100.0, 50.0));
     }
 }

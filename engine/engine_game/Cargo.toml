@@ -1,0 +1,22 @@
+[package]
+name = "engine_game"
+description = "Runs a game, in the editor and on its own."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+egui.workspace = true
+engine_animation.workspace = true
+engine_audio.workspace = true
+engine_core.workspace = true
+engine_physics.workspace = true
+engine_project.workspace = true
+engine_scene.workspace = true
+engine_scripting.workspace = true
+image.workspace = true
+log.workspace = true

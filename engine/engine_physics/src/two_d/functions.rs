@@ -8,6 +8,8 @@ use engine_scene::{
 };
 use rapier2d::{dynamics::RigidBody, math::Rot2};
 
+use crate::root_motion::Movement;
+
 use super::Physics2D;
 
 /// `ForceMode2D.Impulse` in C#: a sudden push, instead of a force that acts during the
@@ -130,6 +132,40 @@ fn move_rotation(world: &mut World, entity: Entity, angle: f32) {
     if angle.is_finite() {
         move_body(world, entity, None, Some(Rot2::new(angle.to_radians())));
     }
+}
+
+/// Returns `false` if the object has no Rigidbody2D.
+pub(crate) fn apply_movement(world: &mut World, entity: Entity, movement: &Movement) -> bool {
+    let (position, angle) = movement.on_plane();
+    let mut new = None;
+    edit(world, entity, |body, _| {
+        let pose = if body.is_kinematic() {
+            *body.next_position()
+        } else {
+            *body.position()
+        };
+        let rotation = Rot2::new(pose.rotation.angle() + angle);
+        if body.is_dynamic() {
+            if let Some(velocity) = movement.velocity() {
+                let y = if movement.moves_height {
+                    velocity.y
+                } else {
+                    body.linvel().y
+                };
+                body.set_linvel(Vec2::new(velocity.x, y), true);
+            }
+            new = Some((None, rotation));
+        } else {
+            new = Some((Some(pose.translation + position), rotation));
+        }
+    });
+    if let Some((position, rotation)) = new {
+        let rotation = (angle.abs() > 1e-6).then_some(rotation);
+        if position.is_some() || rotation.is_some() {
+            move_body(world, entity, position, rotation);
+        }
+    }
+    new.is_some()
 }
 
 fn move_body(world: &mut World, entity: Entity, position: Option<Vec2>, rotation: Option<Rot2>) {

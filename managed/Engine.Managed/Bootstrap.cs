@@ -18,7 +18,9 @@ internal unsafe struct ManagedFunctions
     public delegate* unmanaged<CollisionMessage*, int, void> SendCollisions;
     public delegate* unmanaged<void> Update;
     public delegate* unmanaged<byte*, int, void> SendAnimationEvents;
+    public delegate* unmanaged<ulong*, int, int, void> SendAnimatorMessages;
     public delegate* unmanaged<void> LateUpdate;
+    public delegate* unmanaged<void> LeaveScene;
     public delegate* unmanaged<void> Stop;
     public delegate* unmanaged<ulong, void> SaveValues;
     public delegate* unmanaged<ulong, byte*, int, byte*, int, byte*, int, void> SetValue;
@@ -67,7 +69,9 @@ internal static unsafe class Bootstrap
             SendCollisions = &SendCollisions,
             Update = &Update,
             SendAnimationEvents = &SendAnimationEvents,
+            SendAnimatorMessages = &SendAnimatorMessages,
             LateUpdate = &LateUpdate,
+            LeaveScene = &LeaveScene,
             Stop = &Stop,
             SaveValues = &SaveValues,
             SetValue = &SetValue,
@@ -128,7 +132,14 @@ internal static unsafe class Bootstrap
     }
 
     [UnmanagedCallersOnly]
+    private static void SendAnimatorMessages(ulong* ids, int count, int isIK) =>
+        Guard(() => ScriptRunner.SendAnimatorMessages(new ReadOnlySpan<ulong>(ids, count), isIK != 0));
+
+    [UnmanagedCallersOnly]
     private static void LateUpdate() => Guard(ScriptRunner.LateUpdate);
+
+    [UnmanagedCallersOnly]
+    private static void LeaveScene() => Guard(ScriptRunner.LeaveScene);
 
     [UnmanagedCallersOnly]
     private static void Stop() => Guard(ScriptRunner.Stop);

@@ -10,7 +10,6 @@ mod stl;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fs,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Component, Path, PathBuf},
     sync::{
@@ -19,12 +18,16 @@ use std::{
     },
 };
 
+use engine_project::storage;
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     AssetId, MaterialAsset, TextureAsset,
-    animation::{AnimationClip, BoneTrack, ClipAsset},
+    animation::{
+        AnimationClip, AnimationType, Avatar, AvatarSettings, BoneTrack, ClipAsset, MissingBones,
+        RootSettings, avatar_of,
+    },
     mesh::{MeshAsset, MeshData, Sphere},
 };
 use build::RawMesh;
@@ -56,6 +59,15 @@ pub struct ModelSettings {
     pub materials: BTreeMap<String, AssetId>,
     /// The names of the animation clips that start again at their end.
     pub looped_clips: BTreeSet<String>,
+    pub animation_type: AnimationType,
+    /// The name of the object that carries the movement of a model that is not a person.
+    /// Empty for none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub root_node: String,
+    pub avatar: AvatarSettings,
+    /// What the clips do with the movement of the whole character, by their names.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub root_motion: BTreeMap<String, RootSettings>,
 }
 
 impl Default for ModelSettings {
@@ -67,6 +79,10 @@ impl Default for ModelSettings {
             generate_colliders: false,
             materials: BTreeMap::new(),
             looped_clips: BTreeSet::new(),
+            animation_type: AnimationType::Generic,
+            root_node: String::new(),
+            avatar: AvatarSettings::default(),
+            root_motion: BTreeMap::new(),
         }
     }
 }
@@ -83,6 +99,7 @@ pub struct ModelAsset {
     pub path: PathBuf,
     pub settings: ModelSettings,
     data: OnceLock<Result<ModelData, String>>,
+    avatar: OnceLock<Result<Arc<Avatar>, MissingBones>>,
 }
 
 impl ModelAsset {
@@ -96,6 +113,7 @@ impl ModelAsset {
             path,
             settings,
             data: OnceLock::new(),
+            avatar: OnceLock::new(),
         }
     }
 
@@ -109,6 +127,16 @@ impl ModelAsset {
             result
         });
         data.as_ref().map_err(String::as_str)
+    }
+
+    /// The person that is made from the bones of this file, without looking at the avatar of
+    /// another model. `None` if the file cannot be read.
+    pub fn own_avatar(&self) -> Option<Result<&Arc<Avatar>, &MissingBones>> {
+        let data = self.data().ok()?;
+        let avatar = self
+            .avatar
+            .get_or_init(|| avatar_of(data, data.paths(), &self.settings.avatar).map(Arc::new));
+        Some(avatar.as_ref())
     }
 
     /// What is in the file, if it was read already.
@@ -335,6 +363,12 @@ impl ModelData {
             let clip = AnimationClip {
                 frame_rate: raw.frame_rate,
                 loop_time: settings.looped_clips.contains(&raw.name),
+                model: id,
+                root: settings
+                    .root_motion
+                    .get(&raw.name)
+                    .copied()
+                    .unwrap_or_default(),
                 bones: bones.collect(),
                 ..AnimationClip::default()
             };
@@ -354,9 +388,15 @@ impl ModelData {
     }
 
     /// The only object at the top, which then stands for the whole model. `None` if there
-    /// are several, or if it is a bone.
+    /// are several, or if it is a bone or may be one.
     pub fn single_root(&self) -> Option<usize> {
         single_root(&self.nodes)
+    }
+
+    /// The names of the objects from the one that contains the model to each node.
+    pub fn paths(&self) -> Vec<String> {
+        let nodes = 0..self.nodes.len();
+        nodes.map(|node| path_of(&self.nodes, node)).collect()
     }
 
     pub fn image(&self, id: u32) -> Option<&ModelImage> {
@@ -374,11 +414,22 @@ impl ModelData {
     /// For each mesh that a node shows, the matrices to place it: that of the node, and
     /// those of its bones.
     pub fn placed_meshes(&self) -> impl Iterator<Item = (&ModelNode, &MeshData, Mat4, Vec<Mat4>)> {
-        self.nodes.iter().enumerate().filter_map(|(index, node)| {
-            let mesh = &self.meshes[node.mesh?].asset.data;
-            let bones = node.bones.iter().map(|bone| self.node_matrix(*bone));
-            Some((node, mesh, self.node_matrix(index), bones.collect()))
-        })
+        self.meshes_in_pose(|node| self.node_matrix(node))
+    }
+
+    /// Like [`placed_meshes`](Self::placed_meshes), with other matrices for the nodes.
+    pub fn meshes_in_pose(
+        &self,
+        matrix: impl Fn(usize) -> Mat4,
+    ) -> impl Iterator<Item = (&ModelNode, &MeshData, Mat4, Vec<Mat4>)> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, node)| {
+                let mesh = &self.meshes[node.mesh?].asset.data;
+                let bones = node.bones.iter().map(|bone| matrix(*bone));
+                Some((node, mesh, matrix(index), bones.collect()))
+            })
     }
 
     /// A sphere around everything.
@@ -410,7 +461,9 @@ impl ModelData {
 fn single_root(nodes: &[ModelNode]) -> Option<usize> {
     let mut roots = nodes.iter().enumerate().filter(|(_, n)| n.parent.is_none());
     let (index, root) = roots.next()?;
-    (roots.next().is_none() && !root.is_bone).then_some(index)
+    // Files that only contain animations do not know which objects are bones.
+    let has_meshes = nodes.iter().any(|node| node.mesh.is_some());
+    (roots.next().is_none() && !root.is_bone && has_meshes).then_some(index)
 }
 
 /// The names of the objects from the one that contains the model to a node.
@@ -507,7 +560,7 @@ fn find_image(image: RawImage, model: &Path) -> ImageSource {
             candidates.push(folder.join(place).join(name));
         }
     }
-    let found = candidates.into_iter().find(|path| path.is_file());
+    let found = candidates.into_iter().find(|path| storage::is_file(path));
     match found {
         Some(path) => ImageSource::File(normalized(&path)),
         None => {
@@ -537,7 +590,7 @@ fn normalized(path: &Path) -> PathBuf {
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-    fs::read(path).map_err(|error| format!("{}: {error}", path.display()))
+    storage::read(path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 #[cfg(test)]

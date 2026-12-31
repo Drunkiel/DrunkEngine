@@ -4,14 +4,46 @@
 
 ### Fixed
 
+- Quick clicks are no longer lost in a game that draws slowly.
+- An element that a script selects in `Awake` or `Start` stays selected.
+- A `NullReferenceException` in a script ended the whole editor. It is now shown in the Console.
 - "Open Animation Window" in the Inspector opens the selected clip, also if no object of the scene
   plays it. Before, the window stayed empty.
 - A gamepad that was disconnected while no game was running filled the Console with errors.
 - Gamepads that come back work again without opening the project again.
 - Handles of scroll bars can be seen.
+- Models without a mesh and with one object at the top, as in files that only contain animations,
+  have an object around it. Before, their animations moved the whole character.
 
 ### Added
 
+- Humanoids: characters play animations that were made for another skeleton, for example from
+  Mixamo on a model from Blender or Unreal. Bones are found by their names, and the Avatar window
+  shows and corrects them.
+- Root motion: "Apply Root Motion" of the Animator moves the object or its Rigidbody with the steps
+  of the animation, and `OnAnimatorMove` in C# replaces that.
+- Inverse kinematics: the components Two Bone IK, Look At IK, Chain IK and Foot IK, and
+  `OnAnimatorIK` in C#.
+- State machines in state machines, in the Animator window and in `.controller` files.
+- Scroll views with scrollbars, input fields and dropdowns, in GameObject, UI and in C#. Contents
+  are moved with the mouse, the wheel, the right stick, and by the selection.
+- A keyboard on the screen for players who choose an input field with a gamepad.
+- Styles in texts with tags such as `<b>` and `<color=red>`, bold and italic text, "Best Fit",
+  justified text, three dots for long texts, spacing of letters, and the effects Outline and Shadow.
+- Fonts have a bold and italic font, and others for letters that they lack.
+- Mask, which has the shape of an image, and soft edges of Rect Mask 2D.
+- Navigation of user interfaces: chosen neighbors, from the last control to the first one, between
+  canvases, and arrows in the Scene window.
+- Canvas Scaler with Expand and Shrink, Aspect Ratio Fitter, Safe Area, and a choice of screens in
+  the Game window.
+- Finished games: File, Build Settings turns a project into a game that runs without the editor
+  and without an installed .NET. All assets are in one file.
+- Splash screen with your logo and that of the engine. Position, size, background, time and
+  whether each of them is shown can be chosen, with a preview.
+- `SceneManager` and `Application` in C#.
+- `GamePlugin` for components and systems that finished games need. `EditorRegistrar` lost
+  `register_component` and `schedule`; use `register_plugin`.
+- The page Player of the project settings has an effect. This adds the dependency `libc`.
 - Sounds in WAV, OGG, MP3 and FLAC files. The Inspector shows and plays them.
 - Audio Source, which plays a sound everywhere or in 3D, and Audio Listener. "Master Volume",
   "Speaker Mode" and "Sample Rate" in the project settings have an effect. This adds the

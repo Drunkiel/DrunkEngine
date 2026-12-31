@@ -1,0 +1,23 @@
+[package]
+name = "game_player"
+description = "Runs a finished game. The editor copies it into every game that it builds."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+egui.workspace = true
+egui-winit.workspace = true
+engine_build.workspace = true
+engine_core.workspace = true
+engine_game.workspace = true
+engine_project.workspace = true
+engine_renderer.workspace = true
+engine_scene.workspace = true
+log.workspace = true
+sample_plugin.workspace = true
+winit.workspace = true

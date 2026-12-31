@@ -1,9 +1,9 @@
 //! Pictures of materials and models in the Inspector.
 
-use egui::{PointerButton, Rect, Sense, Ui, vec2};
+use egui::{PointerButton, Pos2, Rect, Sense, Ui, vec2};
 use engine_editor::{
     EditorContext,
-    engine_assets::{ModelData, mesh::Sphere},
+    engine_assets::{ModelData, animation::Avatar, mesh::Sphere},
     engine_scene::{
         components::{Camera, Color, DirectionalLight},
         engine_assets::AssetLibrary,
@@ -36,6 +36,23 @@ impl Default for Preview {
     }
 }
 
+/// Where a picture is, and how to find points of it.
+pub struct Shown {
+    pub rect: Rect,
+    /// From the world to the picture, whose sides are at -1 and 1.
+    matrix: Mat4,
+}
+
+impl Shown {
+    pub fn project(&self, point: Vec3) -> Option<Pos2> {
+        let point = self.matrix * point.extend(1.0);
+        let place = point.truncate() / point.w;
+        let half = self.rect.size() / 2.0;
+        let place = self.rect.center() + vec2(place.x * half.x, -place.y * half.y);
+        (point.w > 0.0).then_some(place)
+    }
+}
+
 impl Preview {
     /// Adds a picture. `sphere` is around everything in `contents`.
     pub fn show(
@@ -45,10 +62,21 @@ impl Preview {
         contents: SceneContents,
         sphere: Sphere,
     ) {
-        let size = vec2(ui.available_width(), HEIGHT);
+        self.show_sized(ui, ctx, contents, sphere, HEIGHT);
+    }
+
+    pub fn show_sized(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &mut EditorContext<'_>,
+        contents: SceneContents,
+        sphere: Sphere,
+        height: f32,
+    ) -> Option<Shown> {
+        let size = vec2(ui.available_width(), height);
         let (rect, response) = ui.allocate_exact_size(size, Sense::drag());
         if !rect.is_positive() {
-            return;
+            return None;
         }
         if response.dragged_by(PointerButton::Primary) {
             let moved = response.drag_delta();
@@ -78,9 +106,11 @@ impl Preview {
             lines: Vec::new(),
             background_lines: 0,
         };
+        let matrix = view.projection * view.view;
         ctx.show_scene(ui, rect, view);
         round_corners(ui, rect);
         response.on_hover_cursor(egui::CursorIcon::Grab);
+        Some(Shown { rect, matrix })
     }
 }
 
@@ -138,6 +168,17 @@ pub fn model(
     id: u64,
     assets: &AssetLibrary,
 ) -> (SceneContents, Sphere) {
+    model_in_pose(ctx, data, id, assets, None)
+}
+
+/// Like [`model`], in the T-pose of an avatar.
+pub fn model_in_pose(
+    ctx: &EditorContext<'_>,
+    data: &ModelData,
+    id: u64,
+    assets: &AssetLibrary,
+    avatar: Option<&Avatar>,
+) -> (SceneContents, Sphere) {
     let mut contents = SceneContents {
         meshes: data.meshes.iter().map(|mesh| mesh.asset.clone()).collect(),
         sky: surroundings(ctx),
@@ -154,7 +195,8 @@ pub fn model(
         .push(RenderMaterial::new(default, assets));
 
     let sphere = data.sphere();
-    for (node, mesh, matrix, bones) in data.placed_meshes() {
+    let matrix = |node| avatar.map_or_else(|| data.node_matrix(node), |a| a.matrix(node));
+    for (node, mesh, matrix, bones) in data.meshes_in_pose(matrix) {
         let first_bone = mesh
             .skin
             .as_ref()

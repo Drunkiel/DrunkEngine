@@ -1,0 +1,16 @@
+[package]
+name = "engine_build"
+description = "Turns a project into a game that runs without the editor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+engine_project.workspace = true
+engine_scripting.workspace = true
+serde.workspace = true
+serde_json.workspace = true

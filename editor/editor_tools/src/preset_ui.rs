@@ -229,10 +229,12 @@ impl PresetInspector {
         let assets = ctx.scene().assets().clone();
         let sorting_layers = ctx.scene().sorting_layers().to_vec();
         let mixer_groups = ctx.scene().mixer_groups();
+        let layers = ctx.scene().layers().to_vec();
         let sources = Sources {
             assets: &assets,
             sorting_layers: &sorting_layers,
             mixer_groups: &mixer_groups,
+            layers: &layers,
         };
         scene.edit_reflected(*id, &preset.target, |value| {
             let value = value.as_partial_reflect_mut();

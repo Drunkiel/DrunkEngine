@@ -17,11 +17,12 @@ use engine_editor::{
     theme::{self, icons, property},
 };
 
-use crate::audio_mixer;
-use crate::preset_ui;
+use crate::{audio_mixer, preset_ui, splash_ui};
 
 pub fn register(registrar: &mut EditorRegistrar<'_>) -> Result<(), RegistryError> {
     registrar.register_settings(SettingsPage::new("Player", player).with_icon(icons::GAME))?;
+    let splash = SettingsPage::with_scene("Splash Screen", splash_ui::page);
+    registrar.register_settings(splash.with_icon(icons::IMAGE))?;
     registrar.register_settings(SettingsPage::new("Time", time).with_icon(icons::CLOCK))?;
     registrar
         .register_settings(SettingsPage::new("Graphics", graphics).with_icon(icons::GRAPHICS))?;
@@ -45,19 +46,7 @@ pub fn register(registrar: &mut EditorRegistrar<'_>) -> Result<(), RegistryError
         .register_settings(SettingsPage::with_scene("Presets", presets).with_icon(icons::PRESET))
 }
 
-/// Shown on pages whose values nothing reads yet. Remove it from a page
-/// together with adding the system that uses the values.
-fn not_used_yet(ui: &mut Ui, system: &str) {
-    let text = format!(
-        "The engine has no {system} yet. These values are saved with the project, but have no \
-         effect."
-    );
-    theme::note(ui, icons::INSPECTOR, theme::ACCENT, &text);
-    ui.add_space(6.0);
-}
-
 fn player(ui: &mut Ui, player: &mut PlayerSettings) {
-    not_used_yet(ui, "game runtime");
     text(ui, "Company Name", &mut player.company_name);
     text(ui, "Product Name", &mut player.product_name);
     text(ui, "Version", &mut player.version);
@@ -82,6 +71,10 @@ fn player(ui: &mut Ui, player: &mut PlayerSettings) {
     );
     checkbox(ui, "Resizable Window", &mut player.resizable);
     checkbox(ui, "Run in Background", &mut player.run_in_background);
+    note(
+        ui,
+        "Whether a finished game goes on while the player uses another window",
+    );
 }
 
 fn time(ui: &mut Ui, time: &mut TimeSettings) {
@@ -371,25 +364,25 @@ fn name_list(ui: &mut Ui, label: &str, names: &mut Vec<String>, max: usize, remo
     });
 }
 
-fn note(ui: &mut Ui, text: &str) {
+pub fn note(ui: &mut Ui, text: &str) {
     property(ui, "", |ui| {
         ui.label(RichText::new(text).small().weak());
     });
 }
 
-fn text(ui: &mut Ui, label: &str, value: &mut String) {
+pub fn text(ui: &mut Ui, label: &str, value: &mut String) {
     property(ui, label, |ui| {
         ui.add(TextEdit::singleline(value).desired_width(f32::INFINITY));
     });
 }
 
-fn checkbox(ui: &mut Ui, label: &str, value: &mut bool) {
+pub fn checkbox(ui: &mut Ui, label: &str, value: &mut bool) {
     property(ui, label, |ui| {
         theme::checkbox(ui, value, "", false);
     });
 }
 
-fn number<N: Numeric>(
+pub fn number<N: Numeric>(
     ui: &mut Ui,
     label: &str,
     value: &mut N,
@@ -401,7 +394,7 @@ fn number<N: Numeric>(
     });
 }
 
-fn choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, options: &[(T, &str)]) {
+pub fn choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, options: &[(T, &str)]) {
     let current = options
         .iter()
         .find(|(option, _)| option == value)

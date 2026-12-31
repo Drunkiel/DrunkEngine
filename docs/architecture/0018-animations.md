@@ -61,7 +61,10 @@ This is only the time for Animators, without drawing.
 
 ## Limits
 
-- No root motion, IK, blend shapes, or transfer of movements between different skeletons.
-- No nested state machines, synchronized layers or scripts on states.
+Humanoids, root motion, inverse kinematics and nested state machines came later, see
+[0023](0023-humanoids-root-motion-ik.md).
+
+
+- No blend shapes, synchronized layers or scripts on states.
 - Fields of scripts are not shown in the preview, because scripts do not run then.
 - Animators outside of the view are not skipped.

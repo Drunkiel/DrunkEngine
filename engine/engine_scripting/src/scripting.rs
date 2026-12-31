@@ -1,6 +1,6 @@
 use std::{
-    collections::BTreeMap,
-    path::Path,
+    collections::{BTreeMap, HashSet},
+    path::{Path, PathBuf},
     sync::{
         Arc,
         mpsc::{self, Receiver, TryRecvError},
@@ -12,7 +12,7 @@ use std::{
 use engine_animation::{AnimationOutput, ScriptDefaults};
 use engine_input::{ActionAsset, InputSystem};
 use engine_physics::{CollisionMessage, Messages};
-use engine_project::sections::InputAxis;
+use engine_project::sections::{BuildScene, InputAxis};
 use engine_scene::{
     ComponentRegistry, ObjectId, Scene, engine_assets::AssetLibrary, ui::events::UiMessage,
 };
@@ -29,6 +29,15 @@ use crate::{
 
 /// How often the files are checked for changes.
 const CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// What scripts are told about an Animator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnimatorMessage {
+    /// OnAnimatorMove, in place of the root motion.
+    Move,
+    /// OnAnimatorIK, after the pose was made.
+    Ik,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScriptStatus {
@@ -57,6 +66,18 @@ pub struct Frame {
 pub struct Application {
     pub company: String,
     pub product: String,
+    pub version: String,
+    /// Whether the game runs in the editor.
+    pub is_editor: bool,
+}
+
+/// The open scene.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveScene {
+    /// Below `Assets`, with `/`. Empty if it was never saved.
+    pub path: String,
+    /// Its place in the list of scenes, if it is there.
+    pub index: Option<usize>,
 }
 
 /// Compiles and runs the scripts of a project. There is one .NET per process, so
@@ -64,12 +85,21 @@ pub struct Application {
 #[derive(Default)]
 pub struct Scripting {
     project: Option<OpenProject>,
+    /// In a finished game, in place of a project.
+    compiled: Option<CompiledScripts>,
     status: ScriptStatus,
     classes: Vec<ScriptClass>,
     runtime: Option<Runtime>,
     is_running: bool,
     /// What the player does. Works without scripts, too.
     pub input: InputSystem,
+}
+
+#[derive(Clone)]
+struct CompiledScripts {
+    engine_folder: PathBuf,
+    assembly: PathBuf,
+    dotnet: Option<PathBuf>,
 }
 
 struct OpenProject {
@@ -100,6 +130,30 @@ impl Scripting {
             build: None,
             checked_at: None,
         });
+    }
+
+    /// Uses scripts that are compiled already, in a finished game. `folder` contains them and
+    /// the C# part of the engine. `dotnet` is the .NET that belongs to the game; without it, the
+    /// installed one is used. Returns whether it worked.
+    pub fn open_compiled(&mut self, folder: &Path, dotnet: Option<&Path>) -> bool {
+        self.project = None;
+        self.compiled = Some(CompiledScripts {
+            engine_folder: folder.to_owned(),
+            assembly: folder.join("Scripts.dll"),
+            dotnet: dotnet.map(Path::to_owned),
+        });
+        self.status = if self.load() {
+            ScriptStatus::Ready
+        } else {
+            ScriptStatus::Failed
+        };
+        self.status == ScriptStatus::Ready
+    }
+
+    /// What is needed to compile the scripts for a finished game. `None` without scripts.
+    pub fn project_files(&self) -> Option<&ScriptProject> {
+        let project = self.project.as_ref()?;
+        (self.status == ScriptStatus::Ready).then_some(&project.files)
     }
 
     pub fn status(&self) -> ScriptStatus {
@@ -243,10 +297,16 @@ impl Scripting {
 
     /// Loads the compiled scripts, which also resets their static fields.
     fn load(&mut self) -> bool {
-        let Some(project) = &self.project else {
-            return false;
+        let files = match (&self.compiled, &self.project) {
+            (Some(compiled), _) => compiled.clone(),
+            (None, Some(project)) => CompiledScripts {
+                engine_folder: project.files.engine_folder(),
+                assembly: project.files.assembly(),
+                dotnet: None,
+            },
+            (None, None) => return false,
         };
-        let runtime = match Runtime::get(&project.files.engine_folder()) {
+        let runtime = match Runtime::get(&files.engine_folder, files.dotnet.as_deref()) {
             Ok(runtime) => runtime,
             Err(error) => {
                 log::error!("scripts cannot be used: {error}");
@@ -254,7 +314,7 @@ impl Scripting {
             }
         };
         self.runtime = Some(runtime);
-        if !runtime.load(&project.files.assembly().to_string_lossy()) {
+        if !runtime.load(&files.assembly.to_string_lossy()) {
             return false;
         }
         match serde_json::from_str::<Vec<ScriptClass>>(&take_text()) {
@@ -278,6 +338,9 @@ impl Scripting {
             && self.load()
             && let Some(runtime) = self.runtime
         {
+            // Those of a game before.
+            native::take_scene_request();
+            native::take_quit_request();
             runtime.start_game(time_scale as f32);
             self.is_running = true;
         }
@@ -337,6 +400,43 @@ impl Scripting {
         self.run(scene, |runtime| runtime.send_animation_events(&events));
     }
 
+    /// Those of the objects that have a script with OnAnimatorMove, or with OnAnimatorIK.
+    pub fn animator_listeners(
+        &self,
+        scene: &Scene,
+        objects: impl Iterator<Item = ObjectId>,
+        message: AnimatorMessage,
+    ) -> Vec<ObjectId> {
+        let classes = self.classes.iter().filter(|class| match message {
+            AnimatorMessage::Move => class.animator_move,
+            AnimatorMessage::Ik => class.animator_ik,
+        });
+        let classes: HashSet<_> = classes.map(|class| class.name.as_str()).collect();
+        if classes.is_empty() || !self.is_running {
+            return Vec::new();
+        }
+        let listens = |id: &ObjectId| {
+            let mut scripts = scene.scripts(*id).iter();
+            scripts.any(|script| script.enabled && classes.contains(script.class.as_str()))
+        };
+        objects.filter(listens).collect()
+    }
+
+    /// Calls OnAnimatorMove or OnAnimatorIK of the scripts on these objects.
+    pub fn send_animator_message(
+        &mut self,
+        scene: &mut Scene,
+        objects: &[ObjectId],
+        message: AnimatorMessage,
+    ) {
+        if objects.is_empty() {
+            return;
+        }
+        let ids: Vec<u64> = objects.iter().map(|id| id.raw()).collect();
+        let is_ik = message == AnimatorMessage::Ik;
+        self.run(scene, |runtime| runtime.send_animator_messages(&ids, is_ik));
+    }
+
     /// The values that the fields of all scripts have in the code.
     pub fn defaults(&self) -> ScriptDefaults {
         let classes = self.classes.iter().map(|class| {
@@ -350,6 +450,26 @@ impl Scripting {
     /// Calls LateUpdate and removes destroyed objects.
     pub fn late_update(&mut self, scene: &mut Scene) {
         self.run(scene, Runtime::late_update);
+    }
+
+    /// Sets the scenes that scripts can open, and the open one.
+    pub fn set_scenes(&mut self, scenes: &[BuildScene], active: ActiveScene) {
+        native::set_scenes(scenes, active);
+    }
+
+    /// The place of the scene in the list that a script wants to open.
+    pub fn take_scene_request(&mut self) -> Option<usize> {
+        native::take_scene_request()
+    }
+
+    /// Whether a script wants the game to end.
+    pub fn take_quit_request(&mut self) -> bool {
+        native::take_quit_request()
+    }
+
+    /// Ends all scripts, because another scene is about to be opened.
+    pub fn leave_scene(&mut self, scene: &mut Scene) {
+        self.run(scene, Runtime::leave_scene);
     }
 
     pub fn stop(&mut self, scene: &mut Scene) {

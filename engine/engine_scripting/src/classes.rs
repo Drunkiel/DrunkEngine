@@ -13,6 +13,12 @@ pub struct ScriptClass {
     pub requires: Vec<String>,
     /// Bits for the kinds of [`Messages`] that the class receives from physics.
     messages: u32,
+    /// Whether the class has OnAnimatorMove.
+    #[serde(default)]
+    pub animator_move: bool,
+    /// Whether the class has OnAnimatorIK.
+    #[serde(default)]
+    pub animator_ik: bool,
     /// Those that buttons and other controls can call.
     pub methods: Vec<ScriptMethod>,
 }

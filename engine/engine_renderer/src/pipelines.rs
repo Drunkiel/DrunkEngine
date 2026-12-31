@@ -218,6 +218,7 @@ impl Builder<'_> {
                 vk::Format::R8G8B8A8_UNORM,
                 offset_of!(SpriteVertex, color),
             ),
+            attribute(3, 0, vec2, offset_of!(SpriteVertex, mask_uv)),
         ];
 
         let solid = vk::PipelineDepthStencilStateCreateInfo::default()

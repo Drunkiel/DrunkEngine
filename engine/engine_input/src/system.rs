@@ -1,7 +1,7 @@
 use crate::{
     actions::{ActionData, ActionEvent, ActionSet, Values},
     asset::ActionAsset,
-    controls::{DeviceLayout, layouts},
+    controls::{DEAD_ZONE, DeviceLayout, dead_zone, layouts},
     devices::{DeviceId, Devices},
     gamepads::Gamepads,
     keys::{FIRST_MOUSE_BUTTON, GameInput, InputFrame, InputState},
@@ -277,6 +277,23 @@ impl InputSystem {
         self.devices
             .last_used()
             .map_or("Keyboard", |device| device.layout.name)
+    }
+
+    /// The right stick of the gamepad that was moved the most, for scrolling.
+    pub fn right_stick(&self) -> [f32; 2] {
+        let layout = layouts::gamepad();
+        let mut controls = layout.controls.iter();
+        let Some(control) = controls.find(|control| control.name == "rightStick") else {
+            return [0.0; 2];
+        };
+        let sticks = self.gamepad_states.iter().map(|state| {
+            let value = |offset| state.values.get(control.channel + offset);
+            let [x, y] = [0, 1].map(|offset| value(offset).copied().unwrap_or(0.0));
+            dead_zone([x, y], DEAD_ZONE)
+        });
+        let length = |[x, y]: &[f32; 2]| x.hypot(*y);
+        let largest = sticks.max_by(|a, b| length(a).total_cmp(&length(b)));
+        largest.unwrap_or_default()
     }
 
     /// Comes from the map `UI` of an asset, or from actions of the engine if it has none.

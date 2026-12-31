@@ -14,6 +14,7 @@ pub mod assets;
 pub mod audio;
 mod changes;
 pub mod components;
+pub mod ik;
 pub mod input;
 pub mod interop;
 pub mod meshes;

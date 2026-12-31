@@ -40,8 +40,8 @@ use engine_scene::{
     render::game_camera,
     templates::{ObjectTemplate, UiTemplate, default_scene},
     ui::{
-        Button, EventArgument, EventCall, RectTransform,
-        events::{self, PointerButton, UiInput, UiState},
+        Button, Dropdown, EventArgument, EventCall, InputField, RectTransform,
+        events::{self, EditKey, PointerButton, TextEvent, UiInput, UiState},
     },
 };
 use engine_scripting::{
@@ -145,6 +145,7 @@ impl Game {
         let camera = game_camera(scene, SCREEN).map(|(_, from)| from);
         let messages = events::update(scene, &self.ui, camera, SCREEN);
         self.ui.buttons = Default::default();
+        self.ui.text.clear();
         scripting.begin_frame(scene, &frame, &axes, &messages);
         for _ in 0..5 {
             scripting.fixed_update(scene);
@@ -258,6 +259,7 @@ fn scripts_run_and_can_be_changed() {
     );
     project.write("UiProbe.cs", include_str!("scripts/UiProbe.cs"));
     project.write("InputProbe.cs", include_str!("scripts/InputProbe.cs"));
+    project.write("FieldProbe.cs", include_str!("scripts/FieldProbe.cs"));
     project.write("ModelProbe.cs", include_str!("scripts/ModelProbe.cs"));
     project.write(
         "AnimationProbe.cs",
@@ -281,6 +283,8 @@ fn scripts_run_and_can_be_changed() {
     scripting.set_application(&Application {
         company: "Engine Tests".to_owned(),
         product: format!("Scripting {}", process::id()),
+        version: "1.2".to_owned(),
+        is_editor: false,
     });
     assert_eq!(wait_for_compiler(&mut scripting), ScriptStatus::Ready);
 
@@ -291,6 +295,7 @@ fn scripts_run_and_can_be_changed() {
             "AnimationProbe",
             "AudioProbe",
             "Bell",
+            "FieldProbe",
             "InputProbe",
             "ModelProbe",
             "Physics2DProbe",
@@ -341,6 +346,7 @@ fn scripts_run_and_can_be_changed() {
     let ui_probe = add_ui_probe(&mut scene, &mut scripting, &project);
 
     let input_probe = add_input_probe(&mut scene, &mut scripting);
+    let field_probe = add_field_probe(&mut scene, &mut scripting);
 
     let model_probe = add_model_probe(&mut scene, &mut scripting);
 
@@ -427,6 +433,7 @@ fn scripts_run_and_can_be_changed() {
     game.start();
     game.frame();
     test_input(&mut game, input_probe);
+    test_fields(&mut game, field_probe);
     game.scripting.stop(&mut game.scene);
     game.scene.restore(&before);
 
@@ -777,6 +784,83 @@ fn add_input_probe(scene: &mut Scene, scripting: &mut Scripting) -> ObjectId {
         scripting.set_value(scene, probe, "InputProbe", field, Some(value));
     }
     probe
+}
+
+fn add_field_probe(scene: &mut Scene, scripting: &mut Scripting) -> ObjectId {
+    let create = |scene: &mut Scene, template, y| {
+        let id = ObjectTemplate::Ui(template).create(scene, None);
+        scene.edit_component(id, |rect: &mut RectTransform| {
+            rect.anchored_position = vec2(-220.0, y);
+        });
+        id
+    };
+    let field = create(scene, UiTemplate::InputField, 200.0);
+    let dropdown = create(scene, UiTemplate::Dropdown, 160.0);
+    let view = create(scene, UiTemplate::ScrollView, -120.0);
+    let probe = scene.create("Fields", None);
+    let call = |method: &str| EventCall {
+        target: ObjectReference::new(Some(probe)),
+        class: "FieldProbe".to_owned(),
+        method: method.to_owned(),
+        argument: EventArgument::Value,
+    };
+    scene.edit_component(field, |field: &mut InputField| {
+        field.on_end_edit.0 = vec![call("Written")];
+    });
+    scene.edit_component(dropdown, |dropdown: &mut Dropdown| {
+        dropdown.on_value_changed.0 = vec![call("Chosen")];
+    });
+    scene.add_script(probe, "FieldProbe");
+    for (name, id) in [("field", field), ("dropdown", dropdown), ("view", view)] {
+        let value = object_reference(id);
+        scripting.set_value(scene, probe, "FieldProbe", name, Some(value));
+    }
+    probe
+}
+
+fn test_fields(game: &mut Game, probe: ObjectId) {
+    let take_log = |game: &mut Game| {
+        let log = game.value(probe, "FieldProbe", "log");
+        let (scripting, scene) = (&mut game.scripting, &mut game.scene);
+        scripting.set_value(scene, probe, "FieldProbe", "log", Some(json!("")));
+        log
+    };
+    let step = |game: &mut Game, step: i32| {
+        let (scripting, scene) = (&mut game.scripting, &mut game.scene);
+        scripting.set_value(scene, probe, "FieldProbe", "step", Some(json!(step)));
+        game.frame();
+        game.frame();
+    };
+    assert_eq!(game.value(probe, "FieldProbe", "results"), json!(""));
+    game.ui.pointer = None;
+    step(game, 1);
+    step(game, 2);
+    let key = |key| TextEvent::Key {
+        key,
+        shift: false,
+        word: false,
+    };
+    game.ui.text = vec![TextEvent::SelectAll, TextEvent::Insert("Ann".to_owned())];
+    game.frame();
+    assert_eq!(take_log(game), json!("text Ann,"));
+    game.ui.text = vec![key(EditKey::Enter)];
+    game.frame();
+    assert_eq!(take_log(game), json!("written Ann,end,submit,"));
+    step(game, 3);
+    step(game, 4);
+
+    let click = |game: &mut Game, y: f32| {
+        game.ui.pointer = Some(SCREEN / 2.0 + vec2(-220.0, y));
+        for (pressed, released) in [(true, false), (false, true)] {
+            game.ui.buttons[0] = PointerButton { pressed, released };
+            game.frame();
+        }
+    };
+    click(game, 160.0);
+    // The second option.
+    click(game, 160.0 - 15.0 - 2.0 - 4.0 - 24.0 - 12.0);
+    assert_eq!(take_log(game), json!("chosen 1,option 1 Hard,"));
+    assert_eq!(game.value(probe, "FieldProbe", "results"), json!(""));
 }
 
 fn test_input(game: &mut Game, probe: ObjectId) {

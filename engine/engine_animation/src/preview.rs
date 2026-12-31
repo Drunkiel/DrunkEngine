@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
-use engine_scene::{Scene, engine_assets::animation::ClipAsset};
+use engine_scene::{
+    Scene, animation::Animator, assets::Assets, engine_assets::animation::ClipAsset,
+};
 
 use crate::{
     binding::{Binding, BoundClip},
     pose::{Combine, Pose},
+    prepare::{Prepared, for_avatar},
 };
 
 /// Shows a clip on the objects of a scene without a running game, for the editor.
@@ -17,10 +20,20 @@ pub struct ClipPreview {
 }
 
 impl ClipPreview {
-    /// Remembers the values that the clip changes.
+    /// Remembers the values that the clip changes. The character moves away from its object
+    /// if the clip says so.
     pub fn new(scene: &Scene, root: Entity, clip: Arc<ClipAsset>) -> Self {
         let mut binding = Binding::new(root, scene.registry().clone());
-        let clip = binding.bind(scene.world(), clip);
+        let world = scene.world();
+        let assets = world.get_resource::<Assets>();
+        let avatar = world
+            .get::<Animator>(root)
+            .map(|animator| animator.avatar.0);
+        let asset = assets.map_or(clip.clone(), |assets| {
+            let avatar = avatar.and_then(|avatar| assets.avatar(avatar));
+            for_avatar(assets, &clip, avatar.as_ref())
+        });
+        let clip = binding.bind(world, Prepared { asset, root: None });
         Self { binding, clip }
     }
 

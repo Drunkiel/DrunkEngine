@@ -2,11 +2,11 @@ use std::{fs, io, path::Path};
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::ProjectError;
+use crate::{ProjectError, storage};
 
 /// Reads a JSON file. Returns `None` if it does not exist.
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, ProjectError> {
-    let text = match fs::read_to_string(path) {
+    let text = match storage::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => return Err(io_error(path, source)),
@@ -29,6 +29,9 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<(), ProjectErro
         source,
     })?;
     text.push('\n');
+    if storage::is_packed(path) {
+        return Err(io_error(path, io::ErrorKind::ReadOnlyFilesystem.into()));
+    }
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder).map_err(|source| io_error(folder, source))?;
     }

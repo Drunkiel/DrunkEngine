@@ -25,7 +25,9 @@ struct ManagedFunctions {
     send_collisions: unsafe extern "C" fn(*const CollisionMessage, i32),
     update: unsafe extern "C" fn(),
     send_animation_events: unsafe extern "C" fn(*const u8, i32),
+    send_animator_messages: unsafe extern "C" fn(*const u64, i32, i32),
     late_update: unsafe extern "C" fn(),
+    leave_scene: unsafe extern "C" fn(),
     stop: unsafe extern "C" fn(),
     save_values: unsafe extern "C" fn(u64),
     set_value: unsafe extern "C" fn(u64, *const u8, i32, *const u8, i32, *const u8, i32),
@@ -61,14 +63,16 @@ type InitializeFn =
 pub struct Runtime(ManagedFunctions);
 
 impl Runtime {
-    /// `folder` contains the C# part of the engine. Only the first call uses it.
-    pub fn get(folder: &Path) -> Result<Self, String> {
+    /// `folder` contains the C# part of the engine, and `dotnet` the .NET to use in place of
+    /// the installed one. Only the first call uses them.
+    pub fn get(folder: &Path, dotnet: Option<&Path>) -> Result<Self, String> {
         static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
-        RUNTIME.get_or_init(|| Self::start(folder)).clone()
+        RUNTIME.get_or_init(|| Self::start(folder, dotnet)).clone()
     }
 
-    fn start(folder: &Path) -> Result<Self, String> {
+    fn start(folder: &Path, dotnet: Option<&Path>) -> Result<Self, String> {
         let initialize = host::start(
+            dotnet,
             &folder.join("Engine.Managed.dll"),
             "Engine.Managed.Bootstrap, Engine.Managed",
             "Initialize",
@@ -133,9 +137,23 @@ impl Runtime {
         unsafe { (self.0.send_animation_events)(events.as_ptr(), length(events.len())) }
     }
 
+    /// Calls OnAnimatorIK or OnAnimatorMove.
+    pub fn send_animator_messages(self, ids: &[u64], is_ik: bool) {
+        // SAFETY: the ids are valid during the call.
+        unsafe {
+            (self.0.send_animator_messages)(ids.as_ptr(), length(ids.len()), i32::from(is_ik));
+        }
+    }
+
     pub fn late_update(self) {
         // SAFETY: takes no pointers.
         unsafe { (self.0.late_update)() }
+    }
+
+    /// Ends all scripts, but not the game.
+    pub fn leave_scene(self) {
+        // SAFETY: takes no pointers.
+        unsafe { (self.0.leave_scene)() }
     }
 
     pub fn stop_game(self) {

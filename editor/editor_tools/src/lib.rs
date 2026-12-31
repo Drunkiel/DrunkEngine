@@ -6,9 +6,12 @@ mod animator_window;
 mod asset_fields;
 mod audio_mixer;
 mod audio_ui;
+mod avatar_window;
+mod build_settings;
 mod console;
 mod event_ui;
 mod external;
+mod font_ui;
 mod frame_stats;
 mod game_view;
 mod grid_copies;
@@ -31,6 +34,7 @@ mod script_ui;
 mod settings_pages;
 mod shared;
 mod shortcuts;
+mod splash_ui;
 mod sprite_editor;
 mod texture_ui;
 mod thumbnails;
@@ -48,11 +52,13 @@ pub const CONSOLE_ID: &str = "engine.console";
 pub const MESSAGE_ID: &str = "engine.message";
 pub const AUDIO_MIXER_ID: &str = "engine.audio_mixer";
 pub const FRAME_STATS_ID: &str = "engine.frame_stats";
+pub const BUILD_SETTINGS_ID: &str = "engine.build_settings";
 pub const PROJECT_SETTINGS_ID: &str = "engine.project_settings";
 pub const GRID_COPIES_ID: &str = "engine.grid_copies";
 pub const SPRITE_EDITOR_ID: &str = "engine.sprite_editor";
 pub const ANIMATION_ID: &str = "engine.animation";
 pub const ANIMATOR_ID: &str = "engine.animator";
+pub const AVATAR_ID: &str = "engine.avatar";
 pub const INPUT_ACTIONS_ID: &str = "engine.input_actions";
 
 pub struct BuiltinTools;
@@ -148,6 +154,12 @@ impl EditorExtension for BuiltinTools {
             animator_window::AnimatorWindow::default,
         )?;
         registrar.register_window(
+            WindowDescriptor::new(AVATAR_ID, "Avatar")
+                .icon(icons::BONES)
+                .without_margin(),
+            avatar_window::AvatarWindow::default,
+        )?;
+        registrar.register_window(
             WindowDescriptor::new(INPUT_ACTIONS_ID, "Input Actions")
                 .icon(icons::INPUT)
                 .without_margin(),
@@ -166,6 +178,13 @@ impl EditorExtension for BuiltinTools {
                 .menu("Edit")
                 .placement(Placement::Floating),
             project_settings::ProjectSettingsWindow::default,
+        )?;
+        registrar.register_window(
+            WindowDescriptor::new(BUILD_SETTINGS_ID, "Build Settings")
+                .icon(icons::MODEL)
+                .menu("File")
+                .placement(Placement::Floating),
+            build_settings::BuildSettingsWindow::default,
         )?;
         settings_pages::register(registrar)
     }

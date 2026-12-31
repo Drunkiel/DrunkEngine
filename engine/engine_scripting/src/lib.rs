@@ -21,9 +21,11 @@ mod runtime;
 mod scripting;
 
 pub use classes::{FieldKind, MethodParameter, ScriptClass, ScriptField, ScriptMethod};
+pub use compiler::{BuildMessage, BuildResult, ScriptProject, dotnet_files, write_engine_files};
 pub use engine_input;
 pub use scripting::{
-    Application, Frame, ScriptStatus, Scripting, read_input_actions, script_template,
+    ActiveScene, AnimatorMessage, Application, Frame, ScriptStatus, Scripting, read_input_actions,
+    script_template,
 };
 
 /// The compiled C# part of the engine.

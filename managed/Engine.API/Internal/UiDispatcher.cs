@@ -19,8 +19,12 @@ internal static class UiDispatcher
     private static UiMessage[] messages = [];
     private static int messageCount;
     private static readonly Press[] presses = new Press[3];
-    /// <summary>Listeners that scripts have added, by the object.</summary>
-    private static readonly Dictionary<ulong, UnityEventBase> events = [];
+    /// <summary>Input fields have three events, and other controls only the first.</summary>
+    private const int EventCount = 3;
+    internal const int EndEdit = 1;
+    internal const int Submit = 2;
+    /// <summary>Listeners that scripts have added, by the object and the number of the event.</summary>
+    private static readonly Dictionary<(ulong, int), UnityEventBase> events = [];
 
     internal static void Clear()
     {
@@ -29,14 +33,20 @@ internal static class UiDispatcher
         events.Clear();
     }
 
-    internal static void Remove(ulong id) => events.Remove(id);
-
-    internal static T Event<T>(ulong id) where T : UnityEventBase, new()
+    internal static void Remove(ulong id)
     {
-        if (events.GetValueOrDefault(id) is not T found)
+        for (int number = 0; number < EventCount; number++)
+        {
+            events.Remove((id, number));
+        }
+    }
+
+    internal static T Event<T>(ulong id, int number = 0) where T : UnityEventBase, new()
+    {
+        if (events.GetValueOrDefault((id, number)) is not T found)
         {
             found = new T();
-            events[id] = found;
+            events[(id, number)] = found;
         }
         return found;
     }
@@ -97,7 +107,7 @@ internal static class UiDispatcher
                 }
                 break;
             case UiMessageKind.BeginDrag:
-                press.Drag = Above<IDragHandler>(target, Controls.Slider);
+                press.Drag = Above<IDragHandler>(target, Controls.Draggable);
                 Send<IBeginDragHandler>(press.Drag, message, (handler, data) => handler.OnBeginDrag(data));
                 break;
             case UiMessageKind.Drag:
@@ -133,6 +143,24 @@ internal static class UiDispatcher
                 CallMethods(message.Target, message.Value != 0f);
                 Event<UnityEvent<bool>>(message.Target).Invoke(message.Value != 0f);
                 break;
+            case UiMessageKind.ValueChanged when Is(message.Target, "engine.dropdown"):
+                CallMethods(message.Target, (int)message.Value);
+                Event<UnityEvent<int>>(message.Target).Invoke((int)message.Value);
+                break;
+            case UiMessageKind.ValueChanged when Is(message.Target, "engine.input_field"):
+                string written = Native.GetInputText(message.Target);
+                CallMethods(message.Target, written);
+                Event<UnityEvent<string>>(message.Target).Invoke(written);
+                break;
+            case UiMessageKind.EndEdit:
+                string text = Native.GetInputText(message.Target);
+                CallMethods(message.Target, text, EndEdit);
+                Event<UnityEvent<string>>(message.Target, EndEdit).Invoke(text);
+                if (message.Value != 0f)
+                {
+                    Event<UnityEvent<string>>(message.Target, Submit).Invoke(text);
+                }
+                break;
             case UiMessageKind.ValueChanged:
                 CallMethods(message.Target, message.Value);
                 Event<UnityEvent<float>>(message.Target).Invoke(message.Value);
@@ -144,9 +172,14 @@ internal static class UiDispatcher
     private enum Controls
     {
         Clickable = 1,
-        Slider = 2,
-        All = Clickable | Slider,
+        Draggable = 2,
+        All = Clickable | Draggable,
     }
+
+    private static readonly string[] clickable =
+        ["engine.button", "engine.toggle", "engine.input_field", "engine.dropdown"];
+    private static readonly string[] draggable =
+        ["engine.slider", "engine.scrollbar", "engine.input_field", "engine.scroll_rect"];
 
     /// <summary>The object itself or the closest one above it with a script that has this
     /// interface. Buttons and other controls handle some events themselves, so nothing above
@@ -157,8 +190,8 @@ internal static class UiDispatcher
         {
             GameObject gameObject = current.gameObject;
             ulong id = gameObject.Id;
-            bool isStop = ((stops & Controls.Clickable) != 0 && (Is(id, "engine.button") || Is(id, "engine.toggle")))
-                || ((stops & Controls.Slider) != 0 && Is(id, "engine.slider"));
+            bool isStop = ((stops & Controls.Clickable) != 0 && Array.Exists(clickable, name => Is(id, name)))
+                || ((stops & Controls.Draggable) != 0 && Array.Exists(draggable, name => Is(id, name)));
             if (isStop || gameObject.Scripts.Exists(script => script is T && script.State is { IsActive: true }))
             {
                 return gameObject;
@@ -207,11 +240,12 @@ internal static class UiDispatcher
 
     // Methods that were chosen in the Inspector
 
-    /// <param name="id">The button, slider or toggle.</param>
+    /// <param name="id">The control.</param>
     /// <param name="value">Its value, for methods that want it.</param>
-    private static void CallMethods(ulong id, object? value)
+    /// <param name="number">Of the event.</param>
+    private static void CallMethods(ulong id, object? value, int number = 0)
     {
-        if (Native.GetEventCalls(id) is not { } text)
+        if (Native.GetEventCalls(id, number) is not { } text)
         {
             return;
         }
@@ -239,7 +273,7 @@ internal static class UiDispatcher
         JsonElement json = call.GetProperty("argument");
         (string kind, object? argument) = call.GetProperty("kind").GetString() switch
         {
-            "value" => (value is bool ? "bool" : "number", value),
+            "value" => (value switch { bool => "bool", int => "integer", string => "text", _ => "number" }, value),
             "bool" => ("bool", json.GetBoolean()),
             "integer" => ("integer", json.GetInt32()),
             "number" => ("number", json.GetSingle()),
@@ -278,6 +312,20 @@ public static class UiCalls
 {
     public static T Event<T>(Component component) where T : UnityEventBase, new() =>
         UiDispatcher.Event<T>(component.gameObject.Id);
+
+    /// <summary>After the player has finished a text.</summary>
+    public static UnityEvent<string> EndEdit(Component field) =>
+        UiDispatcher.Event<UnityEvent<string>>(field.gameObject.Id, UiDispatcher.EndEdit);
+
+    /// <summary>After the player has finished a text with Return.</summary>
+    public static UnityEvent<string> Submit(Component field) =>
+        UiDispatcher.Event<UnityEvent<string>>(field.gameObject.Id, UiDispatcher.Submit);
+
+    public static GameObject? Edited
+    {
+        get => ObjectTable.Get(Native.Edited);
+        set => Native.Edited = value != null ? value.Id : 0;
+    }
 
     public static GameObject? Selected
     {

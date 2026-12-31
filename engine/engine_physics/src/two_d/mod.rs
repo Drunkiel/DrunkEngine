@@ -39,6 +39,7 @@ use crate::{
 };
 use bodies::{Body, Target};
 use events::{Collector, Pair};
+pub(crate) use functions::apply_movement;
 pub use functions::register_functions;
 pub use queries::{QueryOptions2D, QueryShape2D};
 use sync::Queries;

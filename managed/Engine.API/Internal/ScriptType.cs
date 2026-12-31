@@ -16,6 +16,7 @@ internal sealed class ScriptType
     private readonly MethodInfo? start;
     private readonly MethodInfo?[] messages;
     private readonly CollisionMethod?[] collisions;
+    private readonly MethodInfo? animatorIK;
 
     private readonly Dictionary<string, MethodInfo?> inputMethods = [];
 
@@ -24,6 +25,7 @@ internal sealed class ScriptType
         Type = type;
         messages = Array.ConvertAll(Enum.GetNames<Message>(), name => FindMethod(type, name, typeof(void)));
         collisions = [.. Enumerable.Range(0, CollisionMethod.Names.Length).Select(kind => CollisionMethod.Find(type, kind))];
+        animatorIK = FindMethod(type, "OnAnimatorIK", typeof(void), [typeof(int)]);
         start = FindMethod(type, "Start", typeof(void)) ?? FindMethod(type, "Start", typeof(IEnumerator));
         Fields = ScriptField.Collect(type);
     }
@@ -87,6 +89,11 @@ internal sealed class ScriptType
     /// <summary>Null if the script does not have the method.</summary>
     internal Action? Bind(Message message, MonoBehaviour script) =>
         messages[(int)message]?.CreateDelegate<Action>(script);
+
+    internal bool HasAnimatorMove => messages[(int)Message.OnAnimatorMove] != null;
+    internal bool HasAnimatorIK => animatorIK != null;
+
+    internal Action<int>? BindAnimatorIK(MonoBehaviour script) => animatorIK?.CreateDelegate<Action<int>>(script);
 
     /// <summary>Calls Start. Returns its coroutine if it is one.</summary>
     internal IEnumerator? CallStart(MonoBehaviour script)
@@ -183,12 +190,12 @@ internal sealed class ScriptType
     }
 
     /// <summary>Private methods of base classes count too, the most derived one wins.</summary>
-    private static MethodInfo? FindMethod(Type type, string name, Type returnType)
+    private static MethodInfo? FindMethod(Type type, string name, Type returnType, Type[]? parameters = null)
     {
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
         for (Type? current = type; current != null && current != typeof(MonoBehaviour); current = current.BaseType)
         {
-            MethodInfo? method = current.GetMethod(name, flags, Type.EmptyTypes);
+            MethodInfo? method = current.GetMethod(name, flags, parameters ?? Type.EmptyTypes);
             if (method?.ReturnType == returnType)
             {
                 return method;
@@ -210,6 +217,7 @@ internal enum Message
     OnDisable,
     OnDestroy,
     OnApplicationQuit,
+    OnAnimatorMove,
 }
 
 /// <summary>The state of one script in the running game.</summary>
@@ -220,6 +228,9 @@ internal sealed class ScriptState(ScriptType type, MonoBehaviour script)
     internal Action? FixedUpdate { get; } = type.Bind(Message.FixedUpdate, script);
     internal Action? Update { get; } = type.Bind(Message.Update, script);
     internal Action? LateUpdate { get; } = type.Bind(Message.LateUpdate, script);
+
+    internal Action? AnimatorMove { get; } = type.Bind(Message.OnAnimatorMove, script);
+    internal Action<int>? AnimatorIK { get; } = type.BindAnimatorIK(script);
 
     /// <summary>By the kind of the message.</summary>
     internal Action<CollisionMessage>?[]? Collisions { get; } = type.BindCollisions(script);

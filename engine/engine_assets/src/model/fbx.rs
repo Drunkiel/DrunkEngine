@@ -5,10 +5,11 @@ use std::{
     path::Path,
 };
 
+use engine_project::storage;
 use glam::{Mat4, Quat, Vec3, Vec4, vec2, vec3};
 use ufbx::{
-    BakeOpts, CoordinateAxes, CoordinateAxis, GeometryTransformHandling, InheritModeHandling,
-    LoadOpts, MaterialMap, Matrix, MirrorAxis, SpaceConversion, StringOpt,
+    BakeOpts, BlobOpt, CoordinateAxes, CoordinateAxis, GeometryTransformHandling,
+    InheritModeHandling, LoadOpts, MaterialMap, Matrix, MirrorAxis, SpaceConversion, StringOpt,
 };
 
 use super::{
@@ -19,10 +20,27 @@ use super::{
 };
 use crate::{MaterialData, Shader, SurfaceMode, animation::BoneTrack, mesh::SkinVertex};
 
+/// The MTL file that an OBJ file names, or the one with the same name.
+fn packed_materials(path: &Path, bytes: &[u8]) -> Option<Vec<u8>> {
+    if !path.extension()?.eq_ignore_ascii_case("obj") {
+        return None;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let named = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("mtllib "));
+    let named = named.map(|name| path.with_file_name(name.trim()));
+    let mut candidates = named.into_iter().chain([path.with_extension("mtl")]);
+    candidates.find_map(|path| storage::read(&path).ok())
+}
+
 pub fn read(path: &Path) -> Result<RawModel, String> {
     let bytes = read_file(path)?;
     let name = path.to_string_lossy();
+    // The library can only find it in a folder.
+    let materials = storage::is_packed(path).then(|| packed_materials(path, &bytes));
     let options = LoadOpts {
+        obj_mtl_data: materials.flatten().map_or(BlobOpt::Unset, BlobOpt::Owned),
         // For the MTL files of an OBJ file.
         filename: StringOpt::Ref(&name),
         load_external_files: true,

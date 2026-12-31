@@ -10,20 +10,24 @@ use egui::{
     Id, Key, KeyboardShortcut, Label, Modal, Modifiers, Panel, Rect, Ui, containers::menu::MenuBar,
     pos2, vec2,
 };
+use engine_build::BuildRequest;
 use engine_core::EngineContext;
-use engine_project::{Project, ProjectError, assets, sections::TagsAndLayers};
+use engine_game::{GameRegistrar, GameSettings, engine_components};
+use engine_project::{
+    Project, ProjectError, assets,
+    sections::{BuildScene, BuildSettings, PlayerSettings},
+};
 use engine_renderer::{RenderStats, ViewportFrame};
 use engine_scene::{ComponentRegistry, bevy_ecs::schedule::Schedule, templates::ObjectTemplate};
 use engine_scripting::ScriptStatus;
 
 use crate::{
-    DetachedHost, EditorCommand, EditorExtension, EditorRegistrar, HostId, PlayState,
+    DetachedHost, EditorCommand, EditorExtension, EditorRegistrar, GameBuild, HostId, PlayState,
     RegistryError, SceneEditor, SettingsRegistry, WindowDescriptor, WindowManager, WindowRegistry,
     context::Services,
     object_menu,
     preferences::{self, Preferences},
     project_dialog::{DialogResult, ProjectDialog, ProjectRequest},
-    scene_editor::GameSettings,
     theme::{
         self,
         icons::{self, Icon},
@@ -45,6 +49,7 @@ const HOST_TIMEOUT: Duration = Duration::from_millis(250);
 /// The height of the menus and the controls of the game.
 const BAR_HEIGHT: f32 = 26.0;
 
+const FILE_MENU: &str = "File";
 const EDIT_MENU: &str = "Edit";
 const SCENES_FOLDER: &str = "Scenes";
 const FIRST_SCENE: &str = "Main";
@@ -59,6 +64,7 @@ const COPY: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::C)
 const PASTE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::V);
 const SELECT_ALL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::A);
 const DUPLICATE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::D);
+const BUILD_AND_RUN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
 const PLAY: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::P);
 const PAUSE: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::P);
@@ -80,6 +86,7 @@ pub struct Editor {
     /// The OS window that advances the running game, and when it last did.
     game_host: Option<(HostId, Instant)>,
     render_stats: BTreeMap<HostId, RenderStats>,
+    build: GameBuild,
     dialog: Option<ProjectDialog>,
     /// Waits for the user to decide what happens to unsaved changes.
     unconfirmed: Option<SceneChange>,
@@ -152,6 +159,7 @@ impl Editor {
             busy_hosts: BTreeSet::new(),
             game_host: None,
             render_stats: BTreeMap::new(),
+            build: GameBuild::default(),
             dialog: None,
             unconfirmed: None,
             preferences,
@@ -167,8 +175,10 @@ impl Editor {
         extension.register(&mut EditorRegistrar {
             windows: &mut self.registry,
             settings: &mut self.settings,
-            components: &mut self.components,
-            schedule: &mut self.schedule,
+            game: GameRegistrar {
+                components: &mut self.components,
+                schedule: &mut self.schedule,
+            },
         })?;
         log::info!("registered editor extension `{}`", extension.name());
         Ok(())
@@ -209,6 +219,7 @@ impl Editor {
         self.read_shortcuts(ui, &mut actions);
         if host == HostId::MAIN {
             self.poll_scripts(ui, engine);
+            self.poll_build(ui);
         }
         let settings = self.game_settings();
         self.scene.set_settings(settings);
@@ -363,6 +374,7 @@ impl Editor {
     fn set_project(&mut self, project: Project) {
         self.save_project();
         log::info!("opened project {}", project.root().display());
+        self.build.clear();
         self.preferences.add_recent(project.root());
         let last_scene = self.preferences.last_scenes.get(project.root()).cloned();
         self.scene
@@ -517,27 +529,83 @@ impl Editor {
     }
 
     fn game_settings(&mut self) -> GameSettings {
-        let Some(project) = &mut self.project else {
-            let layers = TagsAndLayers::default();
-            return GameSettings {
-                layers: layers.layers,
-                sorting_layers: layers.sorting_layers,
-                ..Default::default()
-            };
+        let project = self.project.as_mut();
+        project.map_or_else(GameSettings::default, |project| {
+            GameSettings::read(&mut project.settings)
+        })
+    }
+
+    // Building
+
+    /// Saves everything and builds the game as soon as the scripts are compiled.
+    fn build_game(&mut self, run: bool) {
+        if self.project.is_none() || self.build.is_running() {
+            return;
+        }
+        self.scene.stop();
+        self.scene.record_changes();
+        if self.scene.is_dirty() && !self.save_scene() {
+            return;
+        }
+        if let Err(error) = self.add_first_scene() {
+            log::error!("could not change the build settings: {error}");
+        }
+        self.save_project();
+        self.scene.import_changes();
+        self.scene.scripting_mut().compile_changes();
+        self.build.wait_for_scripts(run);
+    }
+
+    /// Uses the open scene if the user has not chosen any.
+    fn add_first_scene(&mut self) -> Result<(), ProjectError> {
+        let (Some(project), Some(scene)) = (&mut self.project, self.scene.path()) else {
+            return Ok(());
         };
-        let layers: TagsAndLayers = project.settings.get().unwrap_or_default();
-        GameSettings {
-            player: project.settings.get().unwrap_or_default(),
-            time: project.settings.get().unwrap_or_default(),
-            input: project.settings.get().unwrap_or_default(),
-            physics: project.settings.get().unwrap_or_default(),
-            physics_2d: project.settings.get().unwrap_or_default(),
-            graphics: project.settings.get().unwrap_or_default(),
-            audio: project.settings.get().unwrap_or_default(),
-            mixer: project.settings.get().unwrap_or_default(),
-            layers: layers.layers,
-            sorting_layers: layers.sorting_layers,
-            presets: project.settings.get().unwrap_or_default(),
+        let mut settings: BuildSettings = project.settings.get()?;
+        if settings.scenes.is_empty()
+            && !self.scene.is_prefab_open()
+            && let Some(path) = project.scene_name(scene)
+        {
+            settings.scenes.push(BuildScene {
+                path,
+                enabled: true,
+            });
+            project.settings.set(&settings)?;
+        }
+        Ok(())
+    }
+
+    fn poll_build(&mut self, ui: &Ui) {
+        self.build.poll();
+        if self.build.is_waiting() {
+            match self.scene.scripting().status() {
+                ScriptStatus::Compiling => {}
+                ScriptStatus::Failed => {
+                    let error = "The scripts have errors, see the Console.";
+                    self.build.fail(error.to_owned());
+                }
+                ScriptStatus::Empty | ScriptStatus::Ready => self.start_build(),
+            }
+        }
+        if self.build.is_running() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn start_build(&mut self) {
+        let Some(project) = &mut self.project else {
+            return;
+        };
+        let settings = project.settings.get::<BuildSettings>();
+        let player = project.settings.get::<PlayerSettings>();
+        match (settings, player) {
+            (Ok(settings), Ok(player)) => self.build.start(BuildRequest {
+                project: project.root().to_owned(),
+                name: player.product_name,
+                settings,
+                scripts: self.scene.scripting().project_files().cloned(),
+            }),
+            (Err(error), _) | (_, Err(error)) => self.build.fail(error.to_string()),
         }
     }
 
@@ -598,6 +666,7 @@ impl Editor {
             scene: &mut self.scene,
             viewports: &mut self.viewports,
             render_stats: &self.render_stats,
+            build: &self.build,
         };
         (&mut self.windows, services)
     }
@@ -677,6 +746,8 @@ impl Editor {
             EditorCommand::ClosePrefab => {
                 self.change_scene(SceneChange::ClosePrefab { play: false });
             }
+            EditorCommand::BuildGame { run } => self.build_game(run),
+            EditorCommand::CancelBuild => self.build.cancel(),
             EditorCommand::Exit => self.request_exit(),
         }
     }
@@ -689,6 +760,7 @@ impl Editor {
             scene: &mut self.scene,
             viewports: &mut self.viewports,
             render_stats: &self.render_stats,
+            build: &self.build,
         };
         if let Err(error) = self.windows.open(id, &self.registry, &mut services) {
             log::error!("could not open window: {error}");
@@ -821,6 +893,8 @@ impl Editor {
             read(&PAUSE, MenuAction::Pause);
             read(&PLAY, MenuAction::Play);
             read(&SAVE, MenuAction::Save);
+            let build = EditorCommand::BuildGame { run: true };
+            read(&BUILD_AND_RUN, MenuAction::Command(build));
             if !is_typing {
                 read(&REDO_ALTERNATIVE, MenuAction::Redo);
                 read(&REDO, MenuAction::Redo);
@@ -845,7 +919,7 @@ impl Editor {
     }
 
     fn menus(&self, ui: &mut Ui, actions: &mut Vec<MenuAction>) {
-        ui.menu_button("File", |ui| {
+        ui.menu_button(FILE_MENU, |ui| {
             theme::style_menu(ui);
             self.file_menu(ui, actions);
         });
@@ -863,7 +937,7 @@ impl Editor {
         let mut menus: Vec<&str> = Vec::new();
         for descriptor in self.registry.descriptors() {
             let menu = descriptor.menu.as_str();
-            if ![DEFAULT_MENU, EDIT_MENU].contains(&menu) && !menus.contains(&menu) {
+            if ![DEFAULT_MENU, EDIT_MENU, FILE_MENU].contains(&menu) && !menus.contains(&menu) {
                 menus.push(menu);
             }
         }
@@ -932,6 +1006,25 @@ impl Editor {
             });
         });
         ui.separator();
+        self.window_menu(ui, FILE_MENU, actions);
+        let can_build = has_project && !self.build.is_running();
+        let build = MenuAction::Command(EditorCommand::BuildGame { run: true });
+        let title = "Build And Run";
+        if theme::menu_action(
+            ui,
+            Some(icons::PLAY),
+            title,
+            Some(&BUILD_AND_RUN),
+            can_build,
+        ) {
+            actions.push(build);
+        }
+        ui.separator();
+        let mut item = |ui: &mut Ui, icon: Icon, title: &str, shortcut, enabled, action| {
+            if theme::menu_action(ui, Some(icon), title, shortcut, enabled) {
+                actions.push(action);
+            }
+        };
         let exit = MenuAction::Command(EditorCommand::Exit);
         item(ui, icons::EXIT, "Exit", None, true, exit);
     }
@@ -1026,13 +1119,17 @@ impl Editor {
                 actions.push(action);
             }
         }
+        let progress = self.build.progress().map(|progress| {
+            let percent = progress.fraction * 100.0;
+            format!("Building the game: {}… {percent:.0}%", progress.text)
+        });
         let note = match (state, self.scene.scripting().status()) {
             (PlayState::Stopped, ScriptStatus::Compiling) => Some("Compiling scripts…"),
             (PlayState::Stopped, ScriptStatus::Failed) => Some("The scripts have errors"),
             (PlayState::Stopped, _) => None,
             _ => Some("Changes made while playing are undone when you stop"),
         };
-        if let Some(note) = note {
+        if let Some(note) = progress.as_deref().or(note) {
             let rest = bar.with_min_x(group.right() + 16.0);
             ui.painter_at(rest).text(
                 rest.right_center(),
@@ -1102,14 +1199,6 @@ fn status_bar(ui: &mut Ui, engine: &EngineContext) {
             ui.label("");
         }
     });
-}
-
-fn engine_components() -> ComponentRegistry {
-    let mut components = ComponentRegistry::with_engine_components();
-    engine_animation::register_functions(&mut components);
-    engine_audio::register_functions(&mut components);
-    engine_physics::register_functions(&mut components);
-    components
 }
 
 #[cfg(test)]

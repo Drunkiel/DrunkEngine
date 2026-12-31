@@ -6,8 +6,8 @@ use bevy_ecs::{
 };
 use bevy_reflect::{Reflect, std_traits::ReflectDefault};
 use engine_editor::{
-    EditorContext, EditorEvent, EditorExtension, EditorRegistrar, EditorWindow, Placement,
-    RegistryError, SettingsPage, WindowDescriptor,
+    EditorContext, EditorEvent, EditorExtension, EditorRegistrar, EditorWindow, GamePlugin,
+    GameRegistrar, Placement, RegistryError, SettingsPage, WindowDescriptor,
     egui::{TextEdit, Ui},
     engine_project::SettingsSection,
     engine_scene::{
@@ -48,6 +48,13 @@ impl EditorExtension for SamplePlugin {
         registrar.register_settings(
             SettingsPage::new("Notes (Sample)", notes_settings).with_icon(NOTE),
         )?;
+        registrar.register_plugin(self)
+    }
+}
+
+/// What finished games need, too. `game_player` lists the plugin for them.
+impl GamePlugin for SamplePlugin {
+    fn register(&self, registrar: &mut GameRegistrar<'_>) -> Result<(), RegistryError> {
         registrar
             .register_component::<Rotator>("sample_plugin.rotator", "Rotator")?
             .function("reverse", [], Rotator::reverse)

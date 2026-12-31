@@ -1,6 +1,4 @@
-use std::{error::Error, fmt};
-
-use crate::{EditorWindow, WindowDescriptor};
+use crate::{EditorWindow, RegistryError, WindowDescriptor};
 
 type WindowFactory = Box<dyn Fn() -> Box<dyn EditorWindow>>;
 
@@ -48,19 +46,3 @@ impl WindowRegistry {
         Some((&window.descriptor, (window.factory)()))
     }
 }
-
-#[derive(Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum RegistryError {
-    DuplicateId(String),
-}
-
-impl fmt::Display for RegistryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DuplicateId(id) => write!(f, "the id `{id}` is already registered"),
-        }
-    }
-}
-
-impl Error for RegistryError {}

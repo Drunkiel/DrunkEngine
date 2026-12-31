@@ -5,9 +5,10 @@ use engine_editor::{
     SceneEditor,
     engine_scene::{
         ObjectId, ObjectReference, Scene,
+        bevy_reflect::ReflectMut,
         ui::{
-            BUTTON, Button as UiButton, EventArgument, EventCall, EventCalls, SLIDER, Slider,
-            TOGGLE, Toggle,
+            BUTTON, DROPDOWN, EventArgument, EventCall, EventCalls, INPUT_FIELD, SCROLLBAR, SLIDER,
+            TOGGLE,
         },
     },
     engine_scripting::{MethodParameter, ScriptClass},
@@ -15,6 +16,9 @@ use engine_editor::{
 };
 
 use crate::{asset_fields::picker_button, reflect_ui::Mixed, script_ui};
+
+/// The field with the methods for the end of writing.
+const END_EDIT: &str = "on_end_edit";
 
 /// The type of the value of a control.
 type ValueParameter = Option<MethodParameter>;
@@ -27,24 +31,64 @@ pub fn show(
     component: &str,
     mixed: &Mixed,
 ) {
-    let Some(id) = objects.last().copied() else {
-        return;
-    };
-    let (field, title, value) = match component {
-        BUTTON => ("on_click", "On Click ()", None),
-        SLIDER => (
-            "on_value_changed",
+    let changed = "on_value_changed";
+    let parts: &[(&str, &str, ValueParameter)] = match component {
+        BUTTON => &[("on_click", "On Click ()", None)],
+        SLIDER | SCROLLBAR => &[(
+            changed,
             "On Value Changed (float)",
             Some(MethodParameter::Number),
-        ),
-        TOGGLE => (
-            "on_value_changed",
+        )],
+        TOGGLE => &[(
+            changed,
             "On Value Changed (bool)",
             Some(MethodParameter::Bool),
-        ),
+        )],
+        DROPDOWN => &[(
+            changed,
+            "On Value Changed (int)",
+            Some(MethodParameter::Integer),
+        )],
+        INPUT_FIELD => &[
+            (
+                changed,
+                "On Value Changed (string)",
+                Some(MethodParameter::Text),
+            ),
+            (
+                END_EDIT,
+                "On End Edit (string)",
+                Some(MethodParameter::Text),
+            ),
+        ],
         _ => return,
     };
-    let Some(mut calls) = read(scene.scene(), id, component) else {
+    for (field, title, value) in parts {
+        ui.push_id(field, |ui| {
+            event(ui, scene, objects, component, (field, title, *value), mixed);
+        });
+    }
+}
+
+/// The methods for one event.
+fn event(
+    ui: &mut Ui,
+    scene: &mut SceneEditor,
+    objects: &[ObjectId],
+    component: &str,
+    (field, title, value): (&str, &str, ValueParameter),
+    mixed: &Mixed,
+) {
+    let calls = objects.last().and_then(|id| {
+        let mut calls = None;
+        // Only read here.
+        with_calls(scene.scene_mut(), *id, component, field, |current| {
+            calls = Some(current.clone());
+            false
+        });
+        calls
+    });
+    let Some(mut calls) = calls else {
         return;
     };
     ui.add_space(4.0);
@@ -62,30 +106,31 @@ pub fn show(
     });
     if changed.inner {
         for id in objects {
-            write(scene.scene_mut(), *id, component, &calls);
+            with_calls(scene.scene_mut(), *id, component, field, |current| {
+                current.clone_from(&calls);
+                true
+            });
         }
     }
 }
 
-fn read(scene: &Scene, id: ObjectId, component: &str) -> Option<EventCalls> {
-    match component {
-        BUTTON => scene.component(id).map(|b: &UiButton| b.on_click.clone()),
-        SLIDER => scene
-            .component(id)
-            .map(|s: &Slider| s.on_value_changed.clone()),
-        _ => scene
-            .component(id)
-            .map(|t: &Toggle| t.on_value_changed.clone()),
-    }
-}
-
-fn write(scene: &mut Scene, id: ObjectId, component: &str, calls: &EventCalls) {
-    let calls = calls.clone();
-    match component {
-        BUTTON => scene.edit_component(id, |b: &mut UiButton| b.on_click = calls),
-        SLIDER => scene.edit_component(id, |s: &mut Slider| s.on_value_changed = calls),
-        _ => scene.edit_component(id, |t: &mut Toggle| t.on_value_changed = calls),
-    };
+/// Changes the methods of an event. `edit` returns whether it has changed something.
+fn with_calls(
+    scene: &mut Scene,
+    id: ObjectId,
+    component: &str,
+    field: &str,
+    mut edit: impl FnMut(&mut EventCalls) -> bool,
+) {
+    scene.edit_reflected(id, component, |value| {
+        let value = value.as_partial_reflect_mut();
+        let ReflectMut::Struct(value) = value.reflect_mut() else {
+            return false;
+        };
+        let calls = value.field_mut(field);
+        let calls = calls.and_then(|calls| calls.try_downcast_mut::<EventCalls>());
+        calls.is_some_and(&mut edit)
+    });
 }
 
 /// Returns whether the user has changed something.

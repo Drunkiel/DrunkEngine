@@ -116,7 +116,7 @@ pub fn pick(scene: &Scene, ray: Ray, screen: Vec2) -> Option<ObjectId> {
                     || world.get::<Text>(element.entity).is_some();
                 if is_visible && let Some(distance) = ray.hit_quad(element.corners()) {
                     let point = ray.at(distance).extend(1.0);
-                    let planes = &layout.clips[element.clip];
+                    let planes = &layout.clips[element.clip].planes;
                     if planes.iter().all(|plane| plane.dot(point) >= 0.0) {
                         // Elements of a canvas are in front of each other in their order,
                         // even if they are turned.

@@ -25,12 +25,14 @@ use engine_editor::{
         components::{Camera, Color, DirectionalLight, PointLight, Sky, SpotLight, Transform},
         engine_assets::BuiltinSprite,
         glam::{Mat4, Vec2, Vec3, vec2 as glam_vec2, vec3},
+        ik::{ChainIK, LookAtIK, TwoBoneIK},
         meshes::mesh_of,
         models::bone_lines,
         picking::{pick, pick_rect},
         render::{self, LineVertex, RenderView, ViewPoint},
         sprites::{ScreenCanvases, SpriteRenderer, outlines},
         templates::ObjectTemplate,
+        ui::events,
         ui::{Canvas, RenderMode, is_element},
     },
     theme::{self, icons, kind},
@@ -41,6 +43,7 @@ use rect_tool::{PointerUse, RectTool};
 const BACKGROUND: Color = Color::new(0.18, 0.18, 0.19);
 const ICON_RADIUS: f32 = 11.0;
 const BONE_COLOR: Color32 = Color32::from_rgb(120, 235, 255);
+const IK_COLOR: Color32 = Color32::from_rgb(255, 190, 70);
 
 /// Shorter movements of the pointer are clicks.
 const MIN_RECTANGLE: f32 = 6.0;
@@ -149,6 +152,9 @@ impl EditorWindow for SceneView {
         let painter = ui.painter_at(rect);
         let icons = paint_icons(&painter, &info, editor);
         paint_bones(&painter, &info, editor);
+        paint_ik(&painter, &info, editor);
+
+        paint_navigation(&painter, &info, editor, screen);
 
         let mut pointer_use = PointerUse::default();
         if let Some(active) = editor.selection() {
@@ -623,6 +629,103 @@ fn paint_bones(painter: &Painter, info: &ViewInfo, editor: &SceneEditor) {
                 painter.line_segment([parent, bone], stroke);
                 painter.circle_filled(parent, 3.0, BONE_COLOR);
                 painter.circle_filled(bone, 3.0, BONE_COLOR);
+            }
+        }
+    }
+}
+
+/// Shows the bones that inverse kinematics of the selected objects bends, and their targets.
+fn paint_ik(painter: &Painter, info: &ViewInfo, editor: &SceneEditor) {
+    let scene = editor.scene();
+    let place = |id: ObjectId| info.project(scene.world_matrix(id).w_axis.truncate());
+    // The bones from the tip upwards, the target, and the hint.
+    let mut chains: Vec<(Vec<ObjectId>, Option<ObjectId>, Option<ObjectId>)> = Vec::new();
+    let above = |id: ObjectId, count: i32| {
+        let count = usize::try_from(count).unwrap_or(0) + 1;
+        let bones = iter::successors(Some(id), |id| scene.parent(*id));
+        bones.take(count).collect::<Vec<_>>()
+    };
+    for id in editor.selected() {
+        if let Some(ik) = scene.component::<TwoBoneIK>(id)
+            && let Some(tip) = ik.tip.get()
+        {
+            let middle = ik.middle.get().or_else(|| scene.parent(tip));
+            let root = ik
+                .root
+                .get()
+                .or_else(|| middle.and_then(|middle| scene.parent(middle)));
+            let bones = iter::once(tip).chain(middle).chain(root).collect();
+            chains.push((bones, ik.target.get(), ik.hint.get()));
+        }
+        if let Some(ik) = scene.component::<ChainIK>(id)
+            && let Some(tip) = ik.tip.get()
+        {
+            chains.push((above(tip, ik.chain_length), ik.target.get(), None));
+        }
+        if let Some(ik) = scene.component::<LookAtIK>(id)
+            && let Some(bone) = ik.bone.get()
+        {
+            chains.push((above(bone, ik.chain_length - 1), ik.target.get(), None));
+        }
+    }
+    for (bones, target, hint) in chains {
+        let points: Vec<_> = bones.into_iter().filter_map(place).collect();
+        for pair in points.windows(2) {
+            painter.line_segment([pair[0], pair[1]], Stroke::new(3.0, IK_COLOR));
+        }
+        for point in &points {
+            painter.circle_filled(*point, 3.5, IK_COLOR);
+        }
+        let ends = [
+            (points.first(), target, 6.0),
+            // The hint belongs to the elbow.
+            (points.get(1), hint, 3.5),
+        ];
+        for (from, to, radius) in ends {
+            if let (Some(from), Some(to)) = (from, to.and_then(place)) {
+                let shapes = Shape::dashed_line(&[*from, to], Stroke::new(1.0, IK_COLOR), 4.0, 4.0);
+                painter.extend(shapes);
+                painter.circle_stroke(to, radius, Stroke::new(2.0, IK_COLOR));
+            }
+        }
+    }
+}
+
+/// Shows where the selection goes from the selected control with the keyboard or a gamepad.
+fn paint_navigation(painter: &Painter, info: &ViewInfo, editor: &mut SceneEditor, screen: Vec2) {
+    let Some(id) = editor.selection() else {
+        return;
+    };
+    if events::selectable_of(editor.scene(), id).is_none() {
+        return;
+    }
+    let neighbors = events::neighbors(editor.scene_mut(), id, screen);
+    // The corners of the edges at the top, bottom, left and right, see `rect_corners`.
+    const EDGES: [[usize; 2]; 4] = [[2, 3], [0, 1], [0, 3], [1, 2]];
+    const OPPOSITE: [usize; 4] = [1, 0, 3, 2];
+    let corners = |id| {
+        let found = outlines(editor.scene(), &[id], screen);
+        found.last().map(|(_, corners)| *corners)
+    };
+    let Some(own) = corners(id) else {
+        return;
+    };
+    const TIP: f32 = 7.0;
+    let stroke = Stroke::new(1.5, kind::VIEW);
+    for (way, neighbor) in neighbors.into_iter().enumerate() {
+        let Some(other) = neighbor.and_then(corners) else {
+            continue;
+        };
+        let middle = |corners: [Vec3; 4], way: usize| {
+            let [a, b] = EDGES[way].map(|index| corners[index]);
+            info.project((a + b) / 2.0)
+        };
+        let ends = middle(own, way).zip(middle(other, OPPOSITE[way]));
+        if let Some((from, to)) = ends {
+            let back = (from - to).normalized() * TIP;
+            painter.line_segment([from, to], stroke);
+            for side in [0.5, -0.5] {
+                painter.line_segment([to, to + back + back.rot90() * side], stroke);
             }
         }
     }

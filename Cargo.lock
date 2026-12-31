@@ -1025,6 +1025,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine_build"
+version = "0.1.0"
+dependencies = [
+ "engine_project",
+ "engine_scripting",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "engine_core"
 version = "0.1.0"
 dependencies = [
@@ -1039,7 +1049,9 @@ dependencies = [
  "egui_dock",
  "engine_animation",
  "engine_audio",
+ "engine_build",
  "engine_core",
+ "engine_game",
  "engine_physics",
  "engine_project",
  "engine_renderer",
@@ -1049,6 +1061,22 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "engine_game"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "engine_animation",
+ "engine_audio",
+ "engine_core",
+ "engine_physics",
+ "engine_project",
+ "engine_scene",
+ "engine_scripting",
+ "image",
+ "log",
 ]
 
 [[package]]
@@ -1127,6 +1155,7 @@ dependencies = [
  "engine_project",
  "engine_scene",
  "image",
+ "libc",
  "libloading",
  "log",
  "serde",
@@ -1354,6 +1383,23 @@ dependencies = [
  "futures-task",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "game_player"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-winit",
+ "engine_build",
+ "engine_core",
+ "engine_game",
+ "engine_project",
+ "engine_renderer",
+ "engine_scene",
+ "log",
+ "sample_plugin",
+ "winit",
 ]
 
 [[package]]

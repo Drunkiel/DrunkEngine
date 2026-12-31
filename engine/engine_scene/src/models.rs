@@ -5,8 +5,8 @@ use glam::{Mat4, Vec3};
 
 use crate::{
     ObjectId, ObjectReference, Scene,
-    animation::ANIMATOR,
-    assets::{Assets, MaterialReference, MeshReference},
+    animation::{ANIMATOR, Animator},
+    assets::{Assets, AvatarReference, MaterialReference, MeshReference},
     components::{MeshRenderer, SkinnedMeshRenderer, Transform},
     physics::MeshCollider,
 };
@@ -14,7 +14,8 @@ use crate::{
 /// Creates the objects of a model below `parent`, and returns the one that contains all
 /// others. Reads the file if necessary; the error says why that failed.
 ///
-/// A model with animations gets an Animator, which needs a controller to play them.
+/// A model with animations or an avatar gets an Animator, which needs a controller to play
+/// something.
 ///
 /// Afterwards the objects are independent of the model, except for their meshes and
 /// materials.
@@ -57,8 +58,17 @@ pub fn create(
     for (node, id) in data.nodes.iter().zip(&ids) {
         add_renderer(scene, *id, model, data, node, &ids);
     }
-    if !data.clips.is_empty() {
+    let is_person = scene
+        .world()
+        .resource::<Assets>()
+        .avatar(model.id)
+        .is_some();
+    if !data.clips.is_empty() || is_person {
         scene.add_component(root, ANIMATOR);
+        if is_person {
+            let avatar = AvatarReference(model.id);
+            scene.edit_component(root, |animator: &mut Animator| animator.avatar = avatar);
+        }
     }
     Ok(root)
 }

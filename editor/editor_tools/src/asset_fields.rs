@@ -5,12 +5,13 @@ use egui::{
 };
 use engine_editor::{
     engine_assets::{
-        AssetId, AssetLibrary, SpriteMode, TextureAsset, TextureReference,
-        animation::ClipReference, mesh::PrimitiveMesh,
+        AssetId, AssetLibrary, ModelAsset, SpriteMode, TextureAsset, TextureReference,
+        animation::{AnimationType, ClipReference},
+        mesh::PrimitiveMesh,
     },
     engine_input::ActionAsset,
     engine_scene::assets::{
-        ControllerReference, FontReference, ImageReference, InputActionsReference,
+        AvatarReference, ControllerReference, FontReference, ImageReference, InputActionsReference,
         MaterialReference, MeshReference, SpriteReference,
     },
     engine_scene::audio::AudioClipReference,
@@ -447,16 +448,28 @@ pub fn model_field(
     current: AssetId,
     mixed: bool,
 ) -> Option<AssetId> {
+    model_field_or(ui, assets, current, mixed, "None (Model)")
+}
+
+/// `none` is shown without a model.
+pub fn model_field_or(
+    ui: &mut Ui,
+    assets: &AssetLibrary,
+    current: AssetId,
+    mixed: bool,
+    none: &str,
+) -> Option<AssetId> {
     let text = match assets.model(current) {
         _ if mixed => theme::MIXED,
         Some(model) => &model.name,
-        None if current == 0 => "None (Model)",
+        None if current == 0 => none,
         None => "Missing (Model)",
     };
     let mut result = None;
     let colored = (icons::MODEL, kind::THREE_D);
     let response = picker_button(ui, colored, text, |ui, search| {
-        if theme::menu_item(ui, "None", current == 0 && !mixed).clicked() {
+        let title = none.split(" (").next().unwrap_or(none);
+        if theme::menu_item(ui, title, current == 0 && !mixed).clicked() {
             result = Some(0);
             ui.close();
         }
@@ -684,6 +697,52 @@ pub fn controller_field(
     });
     let dropped = dropped::<DraggedController>(ui, &response);
     dropped.map(|c| c.0).or(result).map(ControllerReference)
+}
+
+/// Like [`model_field`], for the avatar of a model that is a person.
+pub fn avatar_field(
+    ui: &mut Ui,
+    assets: &AssetLibrary,
+    current: AvatarReference,
+    mixed: bool,
+) -> Option<AvatarReference> {
+    let text = match assets.model(current.0) {
+        _ if mixed => theme::MIXED.to_owned(),
+        Some(model) if assets.avatar(model.id).is_none() => {
+            format!("{} (not a Humanoid)", model.name)
+        }
+        Some(model) => format!("{} (Avatar)", model.name),
+        None if current.0 == 0 => "None (Avatar)".to_owned(),
+        None => "Missing (Avatar)".to_owned(),
+    };
+    let is_person = |model: &ModelAsset| model.settings.animation_type == AnimationType::Humanoid;
+    let mut result = None;
+    let colored = (icons::BONES, kind::THREE_D);
+    let response = picker_button(ui, colored, &text, |ui, search| {
+        if theme::menu_item(ui, "None", current.0 == 0 && !mixed).clicked() {
+            result = Some(0);
+            ui.close();
+        }
+        let models = assets.models();
+        let persons: Vec<_> = models.iter().filter(|model| is_person(model)).collect();
+        ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            for model in &persons {
+                let is_current = model.id == current.0 && !mixed;
+                if model.name.to_lowercase().contains(search)
+                    && theme::menu_item(ui, &model.name, is_current).clicked()
+                {
+                    result = Some(model.id);
+                    ui.close();
+                }
+            }
+        });
+        if persons.is_empty() {
+            ui.weak("Set the Animation Type of a model to Humanoid first.");
+        }
+    });
+    let dropped = dropped::<DraggedModel>(ui, &response);
+    let dropped = dropped.filter(|model| assets.model(model.0).is_some_and(|m| is_person(m)));
+    dropped.map(|model| model.0).or(result).map(AvatarReference)
 }
 
 /// A field for a material. `none` is shown without one. Returns the new material if the

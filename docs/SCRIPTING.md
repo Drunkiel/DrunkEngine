@@ -138,6 +138,39 @@ void Footstep(int foot) { }
 - `SetLayerWeight`, `speed`, `updateMode`, `runtimeAnimatorController`.
 - Animations run between `Update` and `LateUpdate`. Change bones in `LateUpdate` to be the last.
 - Clips can change fields of scripts. Those that the Inspector shows can be animated.
+- States in state machines are found by any part of their name: `Hook`, `Combo.Hook` or
+  `Base Layer.Fight.Combo.Hook`.
+
+Root motion is applied by the engine if `applyRootMotion` is on. A script can do it instead:
+
+```csharp
+void OnAnimatorMove()
+{
+    transform.position += animator.deltaPosition * 0.5f;
+    transform.rotation = animator.deltaRotation * transform.rotation;
+}
+```
+
+- `ApplyBuiltinRootMotion()` in `OnAnimatorMove` does what the engine would do. `rootPosition`,
+  `rootRotation`, `velocity`, `angularVelocity` and `hasRootMotion` can always be read.
+
+Hands, feet and the head of a Humanoid can follow goals. They hold for one frame:
+
+```csharp
+void OnAnimatorIK(int layerIndex)
+{
+    animator.SetIKPositionWeight(AvatarIKGoal.RightHand, 1f);
+    animator.SetIKPosition(AvatarIKGoal.RightHand, handle.position);
+    animator.SetLookAtWeight(1f, 0.2f);
+    animator.SetLookAtPosition(handle.position);
+}
+```
+
+- `SetIKRotation`, `SetIKHintPosition` for elbows and knees, `SetBoneLocalRotation`, each in
+  `OnAnimatorIK`. `GetBoneTransform(HumanBodyBones.Head)` works everywhere, `isHuman` tells whether
+  there is an avatar.
+- The components `TwoBoneIK`, `LookAtIK`, `ChainIK` and `FootIK` do this without code, for every
+  skeleton: `GetComponent<TwoBoneIK>().weight = 0.5f`.
 
 ## Sounds
 
@@ -161,6 +194,19 @@ AudioMixer.SetLowPass("Music", 400f);                                 // 0 turns
 
 `AudioMixer` also has `GetVolume`, `GetMute`, `SetMute`, `SetHighPass`, `SetEcho` and `SetReverb`.
 Its changes last until the game stops.
+
+## Scenes and the game
+
+```csharp
+SceneManager.LoadScene("Level 2");   // or its number in File, Build Settings
+Application.Quit();                  // the same as Stop in the editor
+```
+
+- Only scenes in the list of Build Settings can be opened. This happens after the frame. All
+  objects are destroyed, static fields and `PlayerPrefs` stay.
+- `SceneManager.GetActiveScene()` has `name`, `path` and `buildIndex`.
+- `Application` also has `productName`, `companyName`, `version`, `isEditor` and
+  `persistentDataPath`, a folder for saved games.
 
 ## Prefabs
 
@@ -247,10 +293,35 @@ public class Hud : MonoBehaviour
   all sprites of an image or folder. `Resources.Load<Font>` works the same way.
 - For a 2D game, turn on `orthographic` in the camera.
 
+### Input fields, dropdowns and scroll views
+
+```csharp
+nameField.onSubmit.AddListener(text => Debug.Log($"Hello, {text}!"));   // Return, or Done
+nameField.onValueChanged.AddListener(text => Debug.Log(text));          // every letter
+nameField.ActivateInputField();                                         // from the next frame on
+
+quality.ClearOptions();
+quality.AddOptions(new[] { "Low", "Medium", "High" });
+quality.onValueChanged.AddListener(index => Debug.Log(quality.selectedText));
+
+Button row = Instantiate(rowTemplate, list.content.transform);
+list.ScrollToBottom();
+```
+
+- `InputField`: `text`, `characterLimit`, `contentType` (`Integer`, `Password` and others),
+  `lineType`, `readOnly`, `isFocused`, `onEndEdit`. `onScreenKeyboard` turns off the keyboard that
+  players with a gamepad get.
+- `Dropdown`: `value` is the number of the option. `options` has one option in every line.
+- `ScrollRect`: `content.anchoredPosition` is how far it is scrolled. `verticalScrollbar.value` is 1
+  at the top.
+- `Text` understands `<b>`, `<i>`, `<color=#ff8800>` and `<size=150%>`. Turn off `richText` for names
+  that players write.
+- Scripts still receive keys while the player writes. Check `isFocused` first if that matters.
+
 ### Clicks and other events
 
 Add public methods of scripts below "On Click ()" of a button in the Inspector, or listen
-in code. Sliders and toggles have `onValueChanged`:
+in code. Other controls have `onValueChanged`:
 
 ```csharp
 playButton.onClick.AddListener(() => Debug.Log("play"));
@@ -272,7 +343,11 @@ public class Card : MonoBehaviour, IPointerClickHandler
 
 - What is behind an element cannot be clicked, unless `raycastTarget` is off.
 - Keyboard and gamepads move a selection from one control to the next. Choose the first one
-  in the Event System, or call `button.Select()`. Nothing moves while nothing is selected.
+  in the Event System, or call `button.Select()`. Nothing moves while nothing is selected, unless
+  "Select Automatically" is on there. Turn it on for menus only: otherwise the stick that moves
+  the player also selects buttons.
+- `navigation = NavigationMode.Explicit` uses `selectOnUp`, `selectOnDown`, `selectOnLeft` and
+  `selectOnRight`.
 - `EventSystem.current.IsPointerOverGameObject()` tells whether a click belongs to the user
   interface instead of the game.
 
@@ -371,9 +446,12 @@ Settings, Player. `test_projects/input/actions_and_ui` shows all of this.
 
 - Fields for prefabs have the type `Prefab`. A field of the type `GameObject` is for objects of
   the scene, which `Instantiate` copies.
+- One scene is open at a time. There is no `DontDestroyOnLoad`, `LoadSceneAsync` or `sceneLoaded`.
+- `Application.Quit` stops the game in the editor, too.
 - An object can have one component or script of each class.
-- Animators have no root motion, IK, avatars for humanoids, nested state machines or
-  `StateMachineBehaviour`. The component `Animation` does not exist.
+- `OnAnimatorIK` needs no "IK Pass" and is only called for the first layer. There is no
+  `MatchTarget`, `StateMachineBehaviour`, muscle or mirrored animation, and scripts cannot change
+  the avatar. The component `Animation` does not exist.
 - A project has one Audio Mixer. `AudioMixer` is static, takes the name of a group and has methods
   in place of `SetFloat`. There are no snapshots, sends or ducking.
 - Sounds have no Doppler or own curves for the distance. Scripts cannot
@@ -394,6 +472,9 @@ Settings, Player. `test_projects/input/actions_and_ui` shows all of this.
 - `Shift + Space` and `Space` both happen if both have an action.
 - The colors of a button are fields such as `highlightedColor` instead of a `colors` struct.
 - `onValueChanged` is only called for changes by the player, not by scripts.
+- `Dropdown` has texts without images, and `AddOptions` takes strings. There are no `ToggleGroup`,
+  `CanvasGroup` and TextMesh Pro; `Text` has some of its features.
+- `RectTransform` is not a `Transform`: use `content.transform` as the parent for `Instantiate`.
 - Everything is in the namespace `Engine`, also what is in `UnityEngine.InputSystem`,
   `UnityEngine.UI`, `UnityEngine.Events` and `UnityEngine.EventSystems`.
 - `Input.GetAxis` is not smoothed. It is the same as `GetAxisRaw`.

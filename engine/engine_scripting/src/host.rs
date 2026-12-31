@@ -5,7 +5,7 @@
 use std::{
     env::consts::{DLL_PREFIX, DLL_SUFFIX},
     ffi::c_void,
-    fs, mem,
+    mem,
     path::{Path, PathBuf},
     ptr,
 };
@@ -50,10 +50,17 @@ const UNMANAGED_CALLERS_ONLY: *const Char = ptr::without_provenance(usize::MAX);
 /// Starts .NET and returns a pointer to a static method with
 /// `[UnmanagedCallersOnly]`. Call it only once per process.
 ///
+/// `root` is the folder of .NET, or `None` to look for the installed one.
 /// `assembly` is a file next to its `runtimeconfig.json`, and `type_name` includes
 /// the name of the assembly.
-pub fn start(assembly: &Path, type_name: &str, method: &str) -> Result<*const c_void, String> {
-    let root = dotnet::find_root().ok_or("the .NET SDK was not found")?;
+pub fn start(
+    root: Option<&Path>,
+    assembly: &Path,
+    type_name: &str,
+    method: &str,
+) -> Result<*const c_void, String> {
+    let root = root.map(Path::to_owned).or_else(dotnet::find_root);
+    let root = root.ok_or("the .NET runtime was not found")?;
     let library_path = find_hostfxr(&root).ok_or("the .NET installation has no hostfxr")?;
     // SAFETY: this is the library of the .NET installation; loading it has no
     // effects besides.
@@ -85,6 +92,8 @@ pub fn start(assembly: &Path, type_name: &str, method: &str) -> Result<*const c_
         host_path: host_path.as_ptr(),
         dotnet_root: root.as_ptr(),
     };
+    #[cfg(unix)]
+    release_signal_stack();
     let mut handle = ptr::null_mut();
     // SAFETY: all texts end with zero and live until the end of this function.
     let status = unsafe { initialize(config.as_ptr(), &raw const parameters, &raw mut handle) };
@@ -134,16 +143,28 @@ pub fn start(assembly: &Path, type_name: &str, method: &str) -> Result<*const c_
     Ok(function)
 }
 
+/// Lets .NET use a signal stack of its own in this thread.
+///
+/// It turns the signal for reading from address 0 into a `NullReferenceException`. The stack that
+/// Rust has prepared to report overflows is too small for that, so every such mistake in a
+/// script would end the process. .NET makes a larger one, but only if there is none.
+#[cfg(unix)]
+fn release_signal_stack() {
+    let disabled = libc::stack_t {
+        ss_sp: ptr::null_mut(),
+        ss_flags: libc::SS_DISABLE,
+        ss_size: 0,
+    };
+    // SAFETY: the thread is not handling a signal now. Rust only frees the memory of its stack
+    // when the thread ends, and does not mind that it is not used.
+    if unsafe { libc::sigaltstack(&raw const disabled, ptr::null_mut()) } != 0 {
+        log::warn!("could not prepare .NET for errors in scripts");
+    }
+}
+
 /// The newest version of the library.
 fn find_hostfxr(root: &Path) -> Option<PathBuf> {
-    let versions = fs::read_dir(root.join("host/fxr")).ok()?;
-    versions
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .max_by_key(|path| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let numbers = name.split(['.', '-']).map(|part| part.parse().unwrap_or(0));
-            numbers.collect::<Vec<u32>>()
-        })
+    dotnet::newest(&root.join("host/fxr"), "")
         .map(|path| path.join(format!("{DLL_PREFIX}hostfxr{DLL_SUFFIX}")))
 }
 

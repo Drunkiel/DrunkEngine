@@ -19,7 +19,7 @@ mod texture;
 
 pub use audio::{AudioClipAsset, AudioData};
 pub use builtin::{BuiltinSprite, SHAPES, UI_SPRITES};
-pub use font::{DEFAULT_FONT, DEFAULT_FONT_BOLD, FontAsset};
+pub use font::{DEFAULT_FONT, DEFAULT_FONT_BOLD, FontAsset, FontSettings, INTER, INTER_BOLD};
 pub use library::{
     AssetChanges, AssetLibrary, ImportSettings, InputActionsAsset, PrefabAsset, is_audio, is_clip,
     is_controller, is_font, is_image, is_input_actions, is_material, is_model, is_prefab,

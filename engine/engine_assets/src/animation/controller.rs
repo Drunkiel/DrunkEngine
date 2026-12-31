@@ -131,6 +131,53 @@ pub enum LayerBlending {
 /// Identifies a state within its layer.
 pub type StateId = u32;
 
+/// Identifies a state machine within its layer. 0 is the layer itself.
+pub type MachineId = u32;
+
+/// The state machine that every layer has.
+pub const TOP: MachineId = 0;
+
+/// States that belong together, inside of a layer or of another state machine. Its own way
+/// in and out keeps large controllers clear.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StateMachine {
+    pub id: MachineId,
+    pub name: String,
+    /// The state machine that contains it.
+    #[serde(skip_serializing_if = "is_top")]
+    pub parent: MachineId,
+    /// The first state, if no transition from the entry chooses another one. 0 for none.
+    pub default_state: StateId,
+    /// Where it is in the Animator window.
+    pub position: [f32; 2],
+    /// Where the nodes inside of it are.
+    pub entry_position: [f32; 2],
+    pub any_position: [f32; 2],
+    pub exit_position: [f32; 2],
+    pub up_position: [f32; 2],
+}
+
+impl Default for StateMachine {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            parent: TOP,
+            default_state: 0,
+            position: [0.0; 2],
+            entry_position: [20.0, 60.0],
+            any_position: [20.0, 0.0],
+            exit_position: [520.0, 60.0],
+            up_position: [520.0, 0.0],
+        }
+    }
+}
+
+fn is_top(machine: &MachineId) -> bool {
+    *machine == TOP
+}
+
 /// States and the ways between them. One state is active at a time.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -146,6 +193,8 @@ pub struct Layer {
     /// 0 for none.
     pub default_state: StateId,
     pub states: Vec<State>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub machines: Vec<StateMachine>,
     /// Earlier ones are tried first.
     pub transitions: Vec<Transition>,
     /// Where the nodes that every layer has are in the Animator window.
@@ -163,6 +212,7 @@ impl Default for Layer {
             mask: Vec::new(),
             default_state: 0,
             states: Vec::new(),
+            machines: Vec::new(),
             transitions: Vec::new(),
             entry_position: [20.0, 60.0],
             any_position: [20.0, 0.0],
@@ -180,44 +230,218 @@ impl Layer {
         self.states.iter_mut().find(|state| state.id == id)
     }
 
-    /// Adds a state with a name that no other one has. The first one is the default.
+    /// Adds a state to the layer itself, see [`add_state_in`](Self::add_state_in).
     pub fn add_state(&mut self, name: &str, motion: Motion, position: [f32; 2]) -> StateId {
+        self.add_state_in(TOP, name, motion, position)
+    }
+
+    /// Adds a state with a name that no other one in the state machine has. The first one is
+    /// the default.
+    pub fn add_state_in(
+        &mut self,
+        machine: MachineId,
+        name: &str,
+        motion: Motion,
+        position: [f32; 2],
+    ) -> StateId {
         let id = self.states.iter().map(|state| state.id).max().unwrap_or(0) + 1;
-        let name = self.unused_name(name, id);
         self.states.push(State {
             id,
-            name,
+            machine,
             motion,
             position,
             ..Default::default()
         });
-        if self.state(self.default_state).is_none() {
-            self.default_state = id;
+        let name = self.unused_name(name, id);
+        if let Some(state) = self.state_mut(id) {
+            state.name = name;
         }
+        self.fix_default(machine);
         id
     }
 
-    /// `name`, or `name 1` and so on if another state than `id` has it.
-    pub fn unused_name(&self, name: &str, id: StateId) -> String {
-        let is_used = |name: &str| self.states.iter().any(|s| s.id != id && s.name == name);
-        if !is_used(name) {
-            return name.to_owned();
+    /// Chooses the first state of a state machine if its default is not in it any more.
+    fn fix_default(&mut self, machine: MachineId) {
+        let is_inside = |state: &&State| state.machine == machine;
+        let current = self.default_of(machine);
+        if self.state(current).filter(is_inside).is_none() {
+            let first = self.states.iter().find(is_inside);
+            let first = first.map_or(0, |state| state.id);
+            self.set_default(machine, first);
         }
-        let mut names = (1..).map(|number| format!("{name} {number}"));
-        names.find(|name| !is_used(name)).unwrap_or_default()
+    }
+
+    /// The first state of a state machine. 0 for none.
+    pub fn default_of(&self, machine: MachineId) -> StateId {
+        if machine == TOP {
+            self.default_state
+        } else {
+            self.machine(machine).map_or(0, |m| m.default_state)
+        }
+    }
+
+    pub fn set_default(&mut self, machine: MachineId, state: StateId) {
+        if machine == TOP {
+            self.default_state = state;
+        } else if let Some(machine) = self.machine_mut(machine) {
+            machine.default_state = state;
+        }
+    }
+
+    // State machines
+
+    /// `None` for the layer itself.
+    pub fn machine(&self, id: MachineId) -> Option<&StateMachine> {
+        self.machines.iter().find(|machine| machine.id == id)
+    }
+
+    pub fn machine_mut(&mut self, id: MachineId) -> Option<&mut StateMachine> {
+        self.machines.iter_mut().find(|machine| machine.id == id)
+    }
+
+    pub fn add_machine(&mut self, parent: MachineId, name: &str, position: [f32; 2]) -> MachineId {
+        let id = self.machines.iter().map(|m| m.id).max().unwrap_or(TOP) + 1;
+        let name = self.unused_machine_name(name, id, parent);
+        self.machines.push(StateMachine {
+            id,
+            name,
+            parent,
+            position,
+            ..Default::default()
+        });
+        id
+    }
+
+    /// Like [`unused_name`](Self::unused_name), for state machines.
+    pub fn unused_machine_name(&self, name: &str, id: MachineId, parent: MachineId) -> String {
+        unused(name, |name| {
+            let mut machines = self.machines.iter();
+            machines.any(|m| m.id != id && m.parent == parent && m.name == name)
+        })
+    }
+
+    /// A state machine and those that contain it, the innermost first, without the layer.
+    pub fn machines_above(&self, machine: MachineId) -> impl Iterator<Item = &StateMachine> {
+        let first = self.machine(machine);
+        std::iter::successors(first, |machine| self.machine(machine.parent))
+            // Files that were changed by hand can contain circles.
+            .take(self.machines.len())
+    }
+
+    /// Whether a state machine is another one, or inside of it.
+    pub fn is_inside(&self, machine: MachineId, other: MachineId) -> bool {
+        other == TOP || self.machines_above(machine).any(|above| above.id == other)
+    }
+
+    /// Such as `Base Layer.Combat.Attack`.
+    pub fn full_name(&self, state: &State) -> String {
+        let mut names: Vec<&str> = vec![&state.name];
+        names.extend(self.machines_above(state.machine).map(|m| m.name.as_str()));
+        names.push(&self.name);
+        names.reverse();
+        names.join(".")
+    }
+
+    /// Removes a state machine with everything in it.
+    pub fn remove_machine(&mut self, id: MachineId) {
+        let inside: Vec<MachineId> = self.machines.iter().map(|machine| machine.id).collect();
+        let inside: Vec<MachineId> = inside
+            .into_iter()
+            .filter(|machine| self.is_inside(*machine, id))
+            .collect();
+        let states: Vec<StateId> = self.states.iter().map(|state| state.id).collect();
+        for state in states {
+            if self
+                .state(state)
+                .is_some_and(|s| inside.contains(&s.machine))
+            {
+                self.remove_state(state);
+            }
+        }
+        self.machines
+            .retain(|machine| !inside.contains(&machine.id));
+        self.transitions.retain(|transition| {
+            let from = match transition.from {
+                TransitionSource::Machine(id) | TransitionSource::MachineEntry(id) => id,
+                _ => TOP,
+            };
+            let to = match transition.to {
+                TransitionTarget::Machine(id) => id,
+                _ => TOP,
+            };
+            !inside.contains(&from) && !inside.contains(&to)
+        });
+    }
+
+    /// Moves a state into another state machine. Its transitions stay.
+    pub fn move_state(&mut self, id: StateId, machine: MachineId) {
+        let Some(state) = self.state_mut(id) else {
+            return;
+        };
+        let old = std::mem::replace(&mut state.machine, machine);
+        let name = state.name.clone();
+        let name = self.unused_name(&name, id);
+        if let Some(state) = self.state_mut(id) {
+            state.name = name;
+        }
+        // Entries only lead to what is in their own state machine.
+        let entry = TransitionSource::entry_of(old);
+        self.transitions.retain(|transition| {
+            transition.from != entry || transition.to != TransitionTarget::State(id)
+        });
+        self.fix_default(old);
+        self.fix_default(machine);
+    }
+
+    /// Moves a state machine with everything in it into another one. Nothing happens if that
+    /// is inside of it.
+    pub fn move_machine(&mut self, id: MachineId, parent: MachineId) {
+        if id == TOP || (parent != TOP && self.is_inside(parent, id)) {
+            return;
+        }
+        let Some(machine) = self.machine(id) else {
+            return;
+        };
+        let (old, name) = (machine.parent, machine.name.clone());
+        let name = self.unused_machine_name(&name, id, parent);
+        if let Some(machine) = self.machine_mut(id) {
+            machine.parent = parent;
+            machine.name = name;
+        }
+        let entry = TransitionSource::entry_of(old);
+        self.transitions.retain(|transition| {
+            transition.from != entry || transition.to != TransitionTarget::Machine(id)
+        });
+    }
+
+    /// `name`, or `name 1` and so on if another state than `id` in the same state machine has
+    /// it.
+    pub fn unused_name(&self, name: &str, id: StateId) -> String {
+        let machine = self.state(id).map_or(TOP, |state| state.machine);
+        unused(name, |name| {
+            let mut states = self.states.iter();
+            states.any(|s| s.id != id && s.machine == machine && s.name == name)
+        })
     }
 
     /// Removes a state and the transitions from and to it.
     pub fn remove_state(&mut self, id: StateId) {
+        let machine = self.state(id).map_or(TOP, |state| state.machine);
         self.states.retain(|state| state.id != id);
         self.transitions.retain(|transition| {
             transition.from != TransitionSource::State(id)
                 && transition.to != TransitionTarget::State(id)
         });
-        if self.default_state == id {
-            self.default_state = self.states.first().map_or(0, |state| state.id);
-        }
+        self.fix_default(machine);
     }
+}
+
+fn unused(name: &str, is_used: impl Fn(&str) -> bool) -> String {
+    if !is_used(name) {
+        return name.to_owned();
+    }
+    let mut names = (1..).map(|number| format!("{name} {number}"));
+    names.find(|name| !is_used(name)).unwrap_or_default()
 }
 
 /// Something that a layer can do.
@@ -226,6 +450,9 @@ impl Layer {
 pub struct State {
     pub id: StateId,
     pub name: String,
+    /// The state machine that contains it.
+    #[serde(skip_serializing_if = "is_top")]
+    pub machine: MachineId,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub tag: String,
     pub motion: Motion,
@@ -244,6 +471,7 @@ impl Default for State {
         Self {
             id: 0,
             name: String::new(),
+            machine: TOP,
             tag: String::new(),
             motion: Motion::None,
             speed: 1.0,
@@ -372,14 +600,36 @@ pub enum TransitionSource {
     Entry,
     Any,
     State(StateId),
+    /// Like `Entry`, for a state machine in the layer.
+    MachineEntry(MachineId),
+    /// Decides where it goes on after a state machine was left through its exit.
+    Machine(MachineId),
+}
+
+impl TransitionSource {
+    /// The entry of a state machine or of the layer.
+    pub fn entry_of(machine: MachineId) -> Self {
+        match machine {
+            TOP => Self::Entry,
+            machine => Self::MachineEntry(machine),
+        }
+    }
+
+    /// Whether the transition only decides between ways at one time, and so takes no time.
+    pub fn is_instant(self) -> bool {
+        matches!(self, Self::Entry | Self::MachineEntry(_) | Self::Machine(_))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransitionTarget {
-    /// Starts the layer again.
+    /// Leaves the state machine that contains the source. Starts the layer again if that is
+    /// the layer itself.
     Exit,
     State(StateId),
+    /// The entry of a state machine.
+    Machine(MachineId),
 }
 
 /// Which transitions can take the place of one that is not finished.

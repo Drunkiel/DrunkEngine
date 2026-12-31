@@ -5,23 +5,32 @@ use std::{collections::HashMap, sync::Arc};
 use bevy_ecs::{entity::Entity, world::World};
 use engine_scene::{
     ComponentRegistry, ObjectId,
+    animation::Animator,
     engine_assets::{
         AssetLibrary,
         animation::{
-            BlendTree, ClipReference, ControllerAsset, Interruption, Layer, LayerBlending, Motion,
-            ParameterKind, State, StateId, Transition, TransitionSource, TransitionTarget,
+            Avatar, BlendTree, ClipReference, ControllerAsset, Interruption, Layer, LayerBlending,
+            MachineId, Motion, ParameterKind, State, StateId, TOP, Transition, TransitionSource,
+            TransitionTarget,
         },
     },
+    glam::{Quat, Vec3},
 };
 
 use crate::{
     animators::EventMessage,
     binding::{Binding, BoundClip, ScriptValue},
+    ik::IkGoals,
     pose::{Combine, Mask, Pose, Values},
+    prepare::prepare,
+    root::RootMotion,
 };
 
 /// States without a clip take this many seconds.
 const EMPTY_LENGTH: f32 = 1.0;
+
+/// State machines inside of each other, and ways between them, are followed this often.
+const MAX_MACHINES: usize = 32;
 
 /// How far before its start a state begins, so that an exit time there counts.
 const BEFORE_START: f64 = 1e-6;
@@ -144,8 +153,41 @@ pub struct StateStatus {
     pub time: f32,
 }
 
+/// What an instance was made for, besides its controller.
+#[derive(Clone, Default)]
+pub struct Setup {
+    pub avatar: Option<Arc<Avatar>>,
+    /// Whether clips move the object from where it is, instead of putting it somewhere.
+    pub applies_motion: bool,
+}
+
+impl Setup {
+    pub fn new(assets: &AssetLibrary, animator: &Animator) -> Self {
+        Self {
+            avatar: assets.avatar(animator.avatar.0),
+            applies_motion: animator.apply_root_motion,
+        }
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        let version = |setup: &Self| setup.avatar.as_ref().map(|avatar| avatar.version);
+        version(self) == version(other) && self.applies_motion == other.applies_motion
+    }
+}
+
 pub struct Instance {
     pub controller: Arc<ControllerAsset>,
+    pub setup: Setup,
+    /// How the last frame moved the whole object, in its own axes.
+    pub motion: RootMotion,
+    /// Whether any clip can move the object, and the height of it now.
+    pub has_motion: bool,
+    pub moves_height: bool,
+    /// How long the last frame took, in seconds.
+    pub delta: f32,
+    /// What scripts want in this frame.
+    pub goals: IkGoals,
+    pub wants_motion: bool,
     parameters: Vec<f32>,
     layers: Vec<LayerState>,
     binding: Binding,
@@ -161,13 +203,16 @@ impl Instance {
         registry: Arc<ComponentRegistry>,
         assets: &AssetLibrary,
         controller: Arc<ControllerAsset>,
+        setup: Setup,
     ) -> Self {
         let data = &controller.data;
         let mut binding = Binding::new(root, registry);
         let mut clips = HashMap::new();
         for reference in data.clips() {
             if let Some(clip) = assets.clip(reference) {
-                clips.insert(reference, binding.bind(world, clip.clone()));
+                let avatar = setup.avatar.as_ref();
+                let clip = prepare(world, root, assets, clip, avatar, setup.applies_motion);
+                clips.insert(reference, binding.bind(world, clip));
             }
         }
         let layers = data.layers.iter().map(|layer| LayerState {
@@ -182,6 +227,13 @@ impl Instance {
             layers: layers.collect(),
             output: binding.defaults.clone(),
             controller: controller.clone(),
+            setup,
+            motion: RootMotion::default(),
+            has_motion: clips.values().any(|clip: &BoundClip| clip.root.is_some()),
+            moves_height: false,
+            delta: 0.0,
+            goals: IkGoals::default(),
+            wants_motion: false,
             binding,
             clips,
         }
@@ -216,8 +268,14 @@ impl Instance {
     }
 
     /// Whether clips or the controller are different from those in the project.
-    pub fn is_outdated(&self, assets: &AssetLibrary, controller: &ControllerAsset) -> bool {
+    pub fn is_outdated(
+        &self,
+        assets: &AssetLibrary,
+        controller: &ControllerAsset,
+        setup: &Setup,
+    ) -> bool {
         self.controller.version != controller.version
+            || !self.setup.is_same(setup)
             || self.clips.iter().any(|(reference, clip)| {
                 let current = assets.clip(*reference);
                 current.is_none_or(|current| current.version != clip.asset.version)
@@ -296,7 +354,7 @@ impl Instance {
         let speed = (state.speed * multiplier).abs();
         let length = self.motion_length(state);
         Some(StateInfo {
-            full_path_hash: name_hash(&format!("{}.{}", data.name, state.name)),
+            full_path_hash: name_hash(&data.full_name(state)),
             name_hash: name_hash(&state.name),
             tag_hash: name_hash(&state.tag),
             normalized_time: playing.time as f32,
@@ -307,7 +365,8 @@ impl Instance {
         })
     }
 
-    /// The layer and the state with a name such as `Run` or `Base Layer.Run`. A negative
+    /// The layer and the state with a name such as `Run`, `Combat.Attack` or
+    /// `Base Layer.Combat.Attack`. A negative
     /// `layer` stands for the first one with such a state.
     pub fn find_state(&self, layer: i32, hash: i32) -> Option<(usize, StateId)> {
         let layers = self.controller.data.layers.iter().enumerate();
@@ -315,8 +374,19 @@ impl Instance {
             .filter(|(index, _)| usize::try_from(layer).is_err() || layer as usize == *index)
             .find_map(|(index, data)| {
                 let state = data.states.iter().find(|state| {
-                    name_hash(&state.name) == hash
-                        || name_hash(&format!("{}.{}", data.name, state.name)) == hash
+                    if name_hash(&state.name) == hash {
+                        return true;
+                    }
+                    // Without the first names, too.
+                    let name = data.full_name(state);
+                    let mut rest = Some(name.as_str());
+                    while let Some(name) = rest {
+                        if name_hash(name) == hash {
+                            return true;
+                        }
+                        rest = name.split_once('.').map(|(_, rest)| rest);
+                    }
+                    false
                 })?;
                 Some((index, state.id))
             })
@@ -364,6 +434,9 @@ impl Instance {
                 self.layers[index].current = self.first_state(layer);
             }
             self.advance(index, layer, delta);
+            if index == 0 {
+                self.find_motion(layer);
+            }
             self.collect_events(index, layer, object, events);
             self.finish_change(index);
             self.use_transitions(index, layer);
@@ -377,23 +450,50 @@ impl Instance {
 
     /// Where a layer begins.
     fn first_state(&mut self, layer: &Layer) -> Option<Playing> {
-        let entries = layer
-            .transitions
-            .iter()
-            .filter(|transition| transition.from == TransitionSource::Entry && !transition.mute);
-        let mut chosen = None;
-        for transition in entries {
-            if let TransitionTarget::State(state) = transition.to
-                && layer.state(state).is_some()
-                && self.are_met(transition)
-            {
-                self.use_triggers(transition);
-                chosen = Some(state);
-                break;
-            }
+        let state = self.enter(layer, TOP, 0)?;
+        Some(Playing::new(state, 0.0))
+    }
+
+    /// The first of the transitions from an entry or a state machine whose conditions are met.
+    fn choose(&mut self, layer: &Layer, source: TransitionSource) -> Option<TransitionTarget> {
+        let mut transitions = layer.transitions.iter();
+        let chosen = transitions.find(|t| t.from == source && !t.mute && self.are_met(t))?;
+        self.use_triggers(chosen);
+        Some(chosen.to)
+    }
+
+    /// The state with which a state machine begins. `depth` ends circles.
+    fn enter(&mut self, layer: &Layer, machine: MachineId, depth: usize) -> Option<StateId> {
+        if depth > MAX_MACHINES {
+            return None;
         }
-        let state = chosen.unwrap_or(layer.default_state);
-        layer.state(state).map(|state| Playing::new(state.id, 0.0))
+        let entry = TransitionSource::entry_of(machine);
+        let chosen = match self.choose(layer, entry) {
+            Some(TransitionTarget::State(state)) => layer.state(state).map(|state| state.id),
+            Some(TransitionTarget::Machine(inner)) => self.enter(layer, inner, depth + 1),
+            _ => None,
+        };
+        chosen
+            .or_else(|| layer.state(layer.default_of(machine)).map(|state| state.id))
+            .or_else(|| {
+                // It contains only other state machines.
+                let inner = layer.machines.iter().find(|m| m.parent == machine)?;
+                self.enter(layer, inner.id, depth + 1)
+            })
+    }
+
+    /// The state that follows when a state machine is left through its exit.
+    fn leave(&mut self, layer: &Layer, machine: MachineId, depth: usize) -> Option<StateId> {
+        if machine == TOP || depth > MAX_MACHINES {
+            return self.enter(layer, TOP, depth);
+        }
+        let parent = layer.machine(machine).map_or(TOP, |machine| machine.parent);
+        match self.choose(layer, TransitionSource::Machine(machine)) {
+            Some(TransitionTarget::State(state)) => layer.state(state).map(|state| state.id),
+            Some(TransitionTarget::Machine(other)) => self.enter(layer, other, depth + 1),
+            Some(TransitionTarget::Exit) => self.leave(layer, parent, depth + 1),
+            None => self.enter(layer, parent, depth + 1),
+        }
     }
 
     fn advance(&mut self, index: usize, layer: &Layer, delta: f32) {
@@ -420,6 +520,50 @@ impl Instance {
             change.next = next;
             change.elapsed += delta.abs();
         }
+    }
+
+    /// How the clips of the first layer move the whole object in this frame.
+    fn find_motion(&mut self, layer: &Layer) {
+        self.motion = RootMotion::default();
+        self.moves_height = false;
+        if !self.has_motion {
+            return;
+        }
+        let state = &self.layers[0];
+        let progress = state.change.as_ref().map_or(0.0, Change::progress);
+        let next = state.change.as_ref().map(|change| (change.next, progress));
+        let current = state.current.map(|current| (current, 1.0 - progress));
+        let mut position = Vec3::ZERO;
+        let mut rotation = Quat::from_xyzw(0.0, 0.0, 0.0, 0.0);
+        let mut rest = 1.0;
+        let mut moves_height = false;
+        for (playing, weight) in current.into_iter().chain(next) {
+            let Some(state) = layer.state(playing.state).filter(|_| weight > 0.0) else {
+                continue;
+            };
+            for (clip, part, _) in self.clips_of(state) {
+                let Some(root) = &clip.root else {
+                    continue;
+                };
+                let weight = weight * part;
+                let motion = root.between(playing.previous, playing.time);
+                position += motion.position * weight;
+                let sign = if motion.rotation.w < 0.0 { -1.0 } else { 1.0 };
+                rotation += motion.rotation * (sign * weight);
+                rest -= weight;
+                moves_height |= root.moves_height;
+            }
+        }
+        let rotation = rotation + Quat::IDENTITY * f32::max(rest, 0.0);
+        self.moves_height = moves_height;
+        self.motion = RootMotion {
+            position,
+            rotation: if rotation.length_squared() > 1e-8 {
+                rotation.normalize()
+            } else {
+                Quat::IDENTITY
+            },
+        };
     }
 
     fn finish_change(&mut self, index: usize) {
@@ -467,27 +611,32 @@ impl Instance {
                 if active == Some(number) {
                     break;
                 }
+                let can_happen = transition.has_exit_time || !transition.conditions.is_empty();
+                if transition.mute
+                    || !can_happen
+                    || (transition.has_exit_time && !playing.has_passed(transition.exit_time))
+                    || !self.are_met(transition)
+                {
+                    continue;
+                }
                 let target = match transition.to {
-                    TransitionTarget::State(target) => target,
-                    TransitionTarget::Exit => match self.first_state(layer) {
-                        Some(first) => first.state,
-                        None => continue,
-                    },
+                    TransitionTarget::State(target) => layer.state(target).map(|state| state.id),
+                    TransitionTarget::Machine(machine) => self.enter(layer, machine, 0),
+                    TransitionTarget::Exit => {
+                        let state = layer.state(playing.state);
+                        let machine = state.map_or(TOP, |state| state.machine);
+                        self.leave(layer, machine, 0)
+                    }
+                };
+                let Some(target) = target else {
+                    continue;
                 };
                 let is_self = source == any
                     && !transition.to_self
                     && (target == playing.state || active_target == Some(target));
                 // Otherwise the transition that is under way would start again and again.
                 let is_same = active_target == Some(target) && source != any;
-                let can_happen = transition.has_exit_time || !transition.conditions.is_empty();
-                if transition.mute
-                    || is_self
-                    || is_same
-                    || !can_happen
-                    || layer.state(target).is_none()
-                    || (transition.has_exit_time && !playing.has_passed(transition.exit_time))
-                    || !self.are_met(transition)
-                {
+                if is_self || is_same {
                     continue;
                 }
                 self.use_triggers(transition);

@@ -6,7 +6,7 @@ use engine_project::Project;
 use engine_renderer::{RenderStats, ViewportFrame};
 use engine_scene::render::RenderView;
 
-use crate::{HostId, SceneEditor, WindowInstanceId, settings::SettingsRegistry};
+use crate::{GameBuild, HostId, SceneEditor, WindowInstanceId, settings::SettingsRegistry};
 
 /// Something that happened in the editor. Sent to every open window.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +37,12 @@ pub enum EditorCommand {
     OpenPrefab(PathBuf),
     /// Goes back to the scene. Asks what to do with unsaved changes first.
     ClosePrefab,
+    /// Saves everything, then turns the project into a game that runs without the editor, and
+    /// starts it if `run` is true.
+    BuildGame {
+        run: bool,
+    },
+    CancelBuild,
     /// Asks what to do with unsaved changes first.
     Exit,
 }
@@ -49,6 +55,7 @@ pub(crate) struct Services<'a> {
     pub scene: &'a mut SceneEditor,
     pub viewports: &'a mut Vec<ViewportFrame>,
     pub render_stats: &'a BTreeMap<HostId, RenderStats>,
+    pub build: &'a GameBuild,
 }
 
 impl Services<'_> {
@@ -68,6 +75,7 @@ impl Services<'_> {
             scene: self.scene,
             viewports: self.viewports,
             render_stats: self.render_stats,
+            build: self.build,
             commands,
         }
     }
@@ -83,6 +91,7 @@ pub struct EditorContext<'a> {
     scene: &'a mut SceneEditor,
     viewports: &'a mut Vec<ViewportFrame>,
     render_stats: &'a BTreeMap<HostId, RenderStats>,
+    build: &'a GameBuild,
     commands: &'a mut Vec<EditorCommand>,
 }
 
@@ -105,6 +114,11 @@ impl EditorContext<'_> {
         self.scene
     }
 
+    /// The game that is being built with [`EditorCommand::BuildGame`].
+    pub fn build(&self) -> &GameBuild {
+        self.build
+    }
+
     /// What all pictures of scenes in all OS windows contained when they were last drawn.
     pub fn render_stats(&self) -> RenderStats {
         let mut sum = RenderStats::default();
@@ -124,16 +138,17 @@ impl EditorContext<'_> {
     /// Like [`show_scene`](Self::show_scene), for windows that place the picture
     /// behind something they have drawn already.
     pub fn scene_shape(&mut self, ui: &Ui, rect: Rect, view: RenderView) -> Shape {
-        let scale = ui.ctx().pixels_per_point();
-        let size = rect.size() * scale;
+        let size = (rect.size() * ui.ctx().pixels_per_point()).round();
+        self.scaled_scene_shape(rect, [size.x as u32, size.y as u32], view)
+    }
+
+    /// Like [`scene_shape`](Self::scene_shape), for a picture with another number of pixels
+    /// than the part of the window in which it is shown.
+    pub fn scaled_scene_shape(&mut self, rect: Rect, size: [u32; 2], view: RenderView) -> Shape {
         let id = self.instance.0;
         // egui may run a frame more than once; only the last result counts.
         self.viewports.retain(|viewport| viewport.id != id);
-        self.viewports.push(ViewportFrame {
-            id,
-            size: [size.x.round() as u32, size.y.round() as u32],
-            view,
-        });
+        self.viewports.push(ViewportFrame { id, size, view });
         let whole_texture = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         Shape::image(
             ViewportFrame::texture(id),

@@ -11,7 +11,7 @@ edited in the Hierarchy, Inspector and Scene windows, and can be played. Models
 from other programs are drawn with materials, lights, shadows and a sky. Games are written in C#. Objects can
 fall, collide and be connected with joints. Images become sprites for 2D games, with
 2D physics, and user interfaces, which react to mouse, keyboard and gamepads. Animations
-change any value of objects.
+change any value of objects. Finished games run without the editor.
 
 ## Running
 
@@ -43,6 +43,8 @@ cargo clippy --workspace --all-targets
 | `engine/engine_assets` | Images, sprites, fonts, models and materials, and their import settings |
 | `engine/engine_audio` | Mixes sounds and sends them to the speakers |
 | `engine/engine_core` | Services shared by all modules: logging, frame statistics |
+| `engine/engine_game` | Runs a game, in the editor and on its own |
+| `engine/engine_build` | Turns a project into a finished game |
 | `engine/engine_input` | Devices, input actions, gamepads |
 | `engine/engine_scene` | Objects, components, scene files, what to draw |
 | `engine/engine_physics` | Simulates bodies, colliders and joints, in 3D and 2D |
@@ -54,6 +56,7 @@ cargo clippy --workspace --all-targets
 | `engine/engine_renderer` | Vulkan; the only crate that uses it |
 | `editor/editor_tools` | Built-in windows: Scene, Game, Hierarchy, Inspector, Project and others |
 | `editor/editor_app` | OS windows, event loop, list of extensions |
+| `player/game_player` | The program of finished games |
 | `plugins/sample_plugin` | Example extension to copy |
 | `test_projects` | Projects for testing features by hand |
 
@@ -72,6 +75,7 @@ cargo clippy --workspace --all-targets
 | Ctrl+C, Ctrl+V, Ctrl+A | Copy, paste, select all |
 | Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z | Undo, redo |
 | Ctrl+S | Save the scene and the project |
+| Ctrl+B | Build the game and run it |
 | Ctrl+P, Ctrl+Shift+P | Play or stop, pause |
 
 Changes made while playing are undone when the game stops.
@@ -110,10 +114,19 @@ Scene window: every change becomes a key. "Add Property" does the same without r
   together.
 - **Models**: press the arrow on a model in the Project window and drag one of its animations on
   the object. Animations from other files work if the bones have the same names.
+- **Persons**: select the model, choose Humanoid as "Animation Type" and press Apply, for the
+  character and for the file with the animations. The character then plays animations that were
+  made for another skeleton. "Configure Avatar…" shows the bones that were found.
+- **Root motion**: "Apply Root Motion" of the Animator lets the steps of an animation move the
+  object, or its Rigidbody. "Keep in Pose" of each clip in the model decides what does not.
+- **Inverse kinematics**: add Two Bone IK, Look At IK, Chain IK or Foot IK to the character and
+  choose the bone and a target. Foot IK needs only a Humanoid and colliders to stand on.
 - **States**: Window, Animator shows the clips of an object as states. Right-click for new states
   and transitions. Scripts set the parameters, for example `animator.SetFloat("Speed", 2f)`.
+  "Create Sub-State Machine" keeps large controllers clear; a double click opens it.
 
-See [docs/architecture/0018-animations.md](docs/architecture/0018-animations.md).
+See [docs/architecture/0018-animations.md](docs/architecture/0018-animations.md) and
+[0023](docs/architecture/0023-humanoids-root-motion-ik.md).
 
 ## Sounds
 
@@ -125,6 +138,18 @@ Window, Audio Mixer has groups with volume, Mute, Solo and effects. Choose the g
 Source in its field "Output". Changes can be heard at once and are kept, also those made while the
 game runs. See
 [docs/architecture/0020-audio.md](docs/architecture/0020-audio.md).
+
+## Building a game
+
+File, Build Settings has the list of scenes in the game and the button Build And Run. The game is
+put into the folder `Builds` of the project. Copy its whole folder to share it; players need
+neither the engine nor .NET. The first build compiles the player, which takes some minutes.
+"Development Build" uses what is compiled for the editor already.
+
+Edit, Project Settings, Player has the name, the version and the window. Splash Screen has your
+logo and that of the engine: where they are, how large, and whether they are shown at all. The
+messages of a game are in `Player.log`, in the folder of `Application.persistentDataPath`. See
+[docs/architecture/0021-building-games.md](docs/architecture/0021-building-games.md).
 
 ## Presets
 
@@ -142,6 +167,19 @@ Scene window looks at the scene from the front.
 GameObject, UI creates elements, and a canvas for them if there is none. The canvas is
 large in the Scene window: select it, move the pointer over the Scene window and press F.
 Drag elements to move them and their edges to resize them.
+
+- Scroll View, Input Field and Dropdown are ready to use. Put what is scrolled into "Content"; with
+  a Vertical Layout Group and a Content Size Fitter it becomes as large as needed. The look of the
+  list of a dropdown is that of its inactive child "Template".
+- Text understands tags such as `<b>`, `<color=red>` and `<size=30>`. "Best Fit" and "Overflow"
+  decide what happens to long texts, and the components Outline and Shadow add effects. Click a
+  font in the Project window to choose its bold and italic font and those for missing letters.
+- A Rect Mask 2D hides what is outside of its rectangle, if wanted with soft edges. A Mask uses the
+  shape of the image of the same object.
+- Yellow arrows in the Scene window show where a gamepad goes from the selected control. Change
+  that with "Navigation" and "Wrap Around".
+- For different screens, set the Canvas Scaler to "Scale With Screen Size", and choose a screen at
+  the top of the Game window. See also Aspect Ratio Fitter and Safe Area.
 
 ## Input
 
@@ -183,7 +221,7 @@ They are compiled when a file changes. Errors appear in the Console. See
 ## Adding a component and a system
 
 Components are normal `bevy_ecs` components. Register them and the systems in
-your `EditorExtension`:
+a `GamePlugin`, so that finished games have them, too:
 
 ```rust
 #[derive(Component, Reflect, Default)]
@@ -200,6 +238,9 @@ The Inspector shows the fields, scenes store them, and C# scripts can use them
 without further code. Add `.function(...)` to let scripts call methods. Your
 crate needs `bevy_ecs` and `bevy_reflect` as dependencies. The whole example is in
 `plugins/sample_plugin`.
+
+Add the plugin in your `EditorExtension` with `registrar.register_plugin(&MyPlugin)`, and to the
+list in `player/game_player/src/main.rs`.
 
 ## Adding a tool
 

@@ -14,8 +14,9 @@ use crate::{
     components::{Color, WithAlpha},
     render::{Frustum, ViewPoint},
     ui::{
-        self, Canvas, Element, FillDirection, GlyphImage, Image, ImageType, Layout, RectTransform,
-        RenderMode, Text, TextCache, canvas_of,
+        self, Canvas, Clip, Element, FillDirection, GlyphImage, Image, ImageType, Layout, Mask,
+        Outline, PlacedText, RectTransform, RenderMode, Shadow, Text, TextCache, TextOverride,
+        canvas_of,
     },
 };
 
@@ -132,6 +133,8 @@ pub struct SpriteVertex {
     pub uv: Vec2,
     /// sRGB with straight alpha.
     pub color: [u8; 4],
+    /// The place in the image that masks the triangle. Negative without a mask.
+    pub mask_uv: Vec2,
 }
 
 /// What the triangles of a batch show.
@@ -145,6 +148,8 @@ pub enum SpriteTexture {
 #[derive(Clone, Debug)]
 pub struct SpriteBatch {
     pub texture: SpriteTexture,
+    /// Its opacity is multiplied with that of the triangles.
+    pub mask: Option<Arc<TextureAsset>>,
     /// In front of everything in the world.
     pub is_overlay: bool,
     pub first_index: u32,
@@ -304,8 +309,25 @@ struct Painter<'a> {
     overlay: Option<Vec2>,
     vertices: Vec<SpriteVertex>,
     indices: Vec<u32>,
-    batches: Vec<(BatchTexture, bool, u32)>,
+    batches: Vec<Batch>,
+    /// For what is drawn next.
+    mask: Option<Arc<ImageMask>>,
     objects: u32,
+}
+
+struct Batch {
+    texture: BatchTexture,
+    mask: Option<Arc<TextureAsset>>,
+    is_overlay: bool,
+    first_index: u32,
+}
+
+/// The image of a [`Mask`].
+struct ImageMask {
+    texture: Arc<TextureAsset>,
+    /// From where the canvas is to the element with the mask.
+    inverse: Mat4,
+    pieces: Vec<Piece>,
 }
 
 /// Part of a sprite: its corners relative to the object, and those in the texture as
@@ -346,34 +368,31 @@ impl<'a> Painter<'a> {
             vertices: Vec::new(),
             indices: Vec::new(),
             batches: Vec::new(),
+            mask: None,
             objects: 0,
         }
     }
 
     fn finish(self) -> SpriteGeometry {
-        let uses_glyphs =
-            |(texture, ..): &(BatchTexture, bool, u32)| matches!(texture, BatchTexture::Glyphs);
+        let uses_glyphs = |batch: &Batch| matches!(batch.texture, BatchTexture::Glyphs);
         let glyphs = self
             .batches
             .iter()
             .any(uses_glyphs)
             .then(|| self.text.image());
-        let ends = self
-            .batches
-            .iter()
-            .skip(1)
-            .map(|(.., start)| *start)
-            .chain([self.indices.len() as u32]);
+        let ends = self.batches.iter().skip(1).map(|batch| batch.first_index);
+        let ends = ends.chain([self.indices.len() as u32]);
         let batches = self.batches.iter().zip(ends);
-        let batches = batches.filter_map(|((texture, is_overlay, start), end)| {
+        let batches = batches.filter_map(|(batch, end)| {
             Some(SpriteBatch {
-                texture: match texture {
+                texture: match &batch.texture {
                     BatchTexture::Image(texture) => SpriteTexture::Image(texture.clone()),
                     BatchTexture::Glyphs => SpriteTexture::Glyphs(glyphs.clone()?),
                 },
-                is_overlay: *is_overlay,
-                first_index: *start,
-                index_count: end - start,
+                mask: batch.mask.clone(),
+                is_overlay: batch.is_overlay,
+                first_index: batch.first_index,
+                index_count: end - batch.first_index,
             })
         });
         SpriteGeometry {
@@ -384,13 +403,16 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Continues the current batch if it has the same texture.
+    /// Continues the current batch if it has the same textures.
     fn begin(&mut self, texture: BatchTexture) {
         let is_overlay = self.overlay.is_some();
-        if let Some((current, overlay, _)) = self.batches.last()
-            && *overlay == is_overlay
+        let mask = self.mask.as_ref().map(|mask| mask.texture.clone());
+        if let Some(current) = self.batches.last()
+            && current.is_overlay == is_overlay
+            && current.mask.as_ref().map(|mask| mask.version)
+                == mask.as_ref().map(|mask| mask.version)
         {
-            let is_same = match (current, &texture) {
+            let is_same = match (&current.texture, &texture) {
                 (BatchTexture::Image(a), BatchTexture::Image(b)) => a.version == b.version,
                 (BatchTexture::Glyphs, BatchTexture::Glyphs) => true,
                 _ => false,
@@ -399,8 +421,12 @@ impl<'a> Painter<'a> {
                 return;
             }
         }
-        let start = self.indices.len() as u32;
-        self.batches.push((texture, is_overlay, start));
+        self.batches.push(Batch {
+            texture,
+            mask,
+            is_overlay,
+            first_index: self.indices.len() as u32,
+        });
     }
 
     fn sprite(&mut self, renderer: &SpriteRenderer, matrix: Mat4) {
@@ -434,112 +460,210 @@ impl<'a> Painter<'a> {
             SpriteDrawMode::Tiled => tiled(&sprite, min, max, unit),
         };
         for piece in pieces {
-            self.piece(matrix, &piece, color, &[]);
+            self.quad(matrix, piece.corners(), color, &Clip::default());
         }
     }
 
     fn canvas(&mut self, canvas: Entity, matrix: Mat4, screen: Vec2) {
         let layout = ui::place_canvas(self.scene, self.text, canvas, matrix, screen);
         let world = self.scene.world();
+        // The last one, because the elements below a mask follow each other.
+        let mut mask_index = None;
         for element in &layout.elements {
             let clip = &layout.clips[element.clip];
+            if clip.mask != mask_index {
+                mask_index = clip.mask;
+                self.mask = mask_index.and_then(|index| self.image_mask(&layout.elements[index]));
+            }
             let Ok(entity) = world.get_entity(element.entity) else {
                 continue;
             };
-            if let Some(image) = entity.get::<Image>() {
+            let effects = Effects::new(entity.get::<Shadow>(), entity.get::<Outline>());
+            let is_shown = |mask: &Mask| mask.show_mask_graphic;
+            if let Some(image) = entity.get::<Image>()
+                && entity.get::<Mask>().is_none_or(is_shown)
+            {
                 let tint = layout.tints.get(&element.entity);
                 let tint = tint.copied().unwrap_or(Color::WHITE);
-                self.image(image, image.color.tinted(tint), element, clip);
+                self.image(image, image.color.tinted(tint), element, clip, &effects);
             }
             if let Some(text) = entity.get::<Text>() {
-                self.text(text, element, clip);
+                let shown = layout.texts.get(&element.entity);
+                self.text(text, shown, element, clip, &effects);
             }
         }
+        self.mask = None;
     }
 
-    fn image(&mut self, image: &Image, color: Color, element: &Element, clip: &[Vec4]) {
+    /// `None` for images without a sprite, whose rectangle is enough.
+    fn image_mask(&self, element: &Element) -> Option<Arc<ImageMask>> {
+        let image = self.scene.world().get::<Image>(element.entity)?;
+        let texture = self.assets.texture(image.sprite.texture)?;
+        let sprite = texture.sprite(image.sprite.sprite)?;
+        let inverse = element.matrix.inverse();
+        inverse.is_finite().then(|| {
+            Arc::new(ImageMask {
+                texture: texture.clone(),
+                inverse,
+                pieces: image_pieces(image, &sprite, element),
+            })
+        })
+    }
+
+    fn image(
+        &mut self,
+        image: &Image,
+        color: Color,
+        element: &Element,
+        clip: &Clip,
+        effects: &Effects,
+    ) {
         if color.a <= 0.0 {
             return;
         }
         let assets = self.assets;
-        let color = color.to_bytes();
-        let (mut min, mut max) = (element.min, element.max);
         let texture = assets.texture(image.sprite.texture);
         let sprite = texture.and_then(|texture| texture.sprite(image.sprite.sprite));
-        let mut pieces = match (texture, &sprite) {
+        let pieces = match (texture, &sprite) {
             (Some(texture), Some(sprite)) => {
                 self.begin(BatchTexture::Image(texture.clone()));
-                let can_keep = matches!(image.image_type, ImageType::Simple | ImageType::Filled);
-                if image.preserve_aspect && can_keep {
-                    let original = Vec2::from(sprite.size());
-                    let scale = (element.size() / original).min_element();
-                    let margin = (element.size() - original * scale) / 2.0;
-                    (min, max) = (min + margin, max - margin);
-                }
-                let unit = 100.0 / sprite.pixels_per_unit;
-                match image.image_type {
-                    ImageType::Simple | ImageType::Filled => vec![whole(sprite, min, max)],
-                    ImageType::Sliced => sliced(sprite, min, max, unit),
-                    ImageType::Tiled => tiled(sprite, min, max, unit),
-                }
+                image_pieces(image, sprite, element)
             }
             // The sprite was deleted. A white area would hide everything behind it.
             _ if !image.sprite.is_none() => return,
             _ => {
                 self.begin(BatchTexture::Glyphs);
-                let uv = self.text.white_uv();
-                let uv = [uv.x, uv.y, uv.x, uv.y];
-                vec![Piece { min, max, uv }]
+                let mut piece = self.plain(element.min, element.max);
+                if image.image_type == ImageType::Filled {
+                    piece = filled(&piece, image.fill_direction, image.fill_amount);
+                }
+                vec![piece]
             }
         };
         self.objects += 1;
-        if image.image_type == ImageType::Filled {
-            for piece in &mut pieces {
-                *piece = filled(piece, image.fill_direction, image.fill_amount);
+        let mut draw = |offset: Vec2, color: Color| {
+            let color = color.to_bytes();
+            for piece in &pieces {
+                let corners = piece.corners().map(|(place, uv)| (place + offset, uv));
+                self.quad(element.matrix, corners, color, clip);
+            }
+        };
+        if let Some((effect_color, distance)) = effects.shadow {
+            draw(distance, effect_color.with_alpha(effect_color.a * color.a));
+        }
+        if let Some((effect_color, width)) = effects.outline {
+            let effect_color = effect_color.with_alpha(effect_color.a * color.a);
+            for step in 0..8 {
+                let angle = step as f32 * std::f32::consts::FRAC_PI_4;
+                draw(Vec2::from_angle(angle) * width, effect_color);
             }
         }
-        for piece in pieces {
-            self.piece(element.matrix, &piece, color, clip);
-        }
+        draw(Vec2::ZERO, color);
     }
 
-    fn text(&mut self, text: &Text, element: &Element, clip: &[Vec4]) {
-        let Some(font) = self.assets.font(text.font.0) else {
-            return;
-        };
-        if text.color.a <= 0.0 || text.text.is_empty() {
+    /// A rectangle with one color, for the texture with letters.
+    fn plain(&self, min: Vec2, max: Vec2) -> Piece {
+        let uv = self.text.white_uv();
+        let uv = [uv.x, uv.y, uv.x, uv.y];
+        Piece { min, max, uv }
+    }
+
+    fn text(
+        &mut self,
+        text: &Text,
+        shown: Option<&TextOverride>,
+        element: &Element,
+        clip: &Clip,
+        effects: &Effects,
+    ) {
+        let field = shown.and_then(|shown| shown.field.as_ref());
+        let contents = shown.map_or(&text.text, |shown| &shown.text);
+        if text.color.a <= 0.0 || (contents.is_empty() && field.is_none()) {
             return;
         }
+        let corners = [element.min, element.max];
+        let Some(placed) = PlacedText::new(self.text, self.assets, text, shown, corners) else {
+            return;
+        };
         self.objects += 1;
         self.begin(BatchTexture::Glyphs);
-        let size = element.size();
-        let width = text.wrap.then_some(size.x);
-        let layout = self
-            .text
-            .layout(font, &text.text, text.font_size, text.line_spacing, width);
+        if let Some(field) = field
+            && let Some((start, end)) = field.selection
+        {
+            let color = field.selection_color.to_bytes();
+            for [min, max] in placed.selection(start, end) {
+                let piece = self.plain(min, max);
+                self.quad(element.matrix, piece.corners(), color, clip);
+            }
+        }
+
         let scale = element.matrix.x_axis.truncate().length();
-        let glyph_size = if self.overlay.is_some() {
-            ui::glyph_size(text.font_size * scale)
+        let is_overlay = self.overlay.is_some();
+        let zoom = if is_overlay {
+            scale
         } else {
             let position = element.matrix.w_axis;
             let clip = self.from.projection * self.from.view * position;
             // Pixels on the screen per unit at this depth.
             let zoom = self.from.projection.y_axis.y * self.from.size.y / 2.0 / clip.w.max(0.01);
-            ui::glyph_size_in_world(text.font_size * scale * zoom)
+            scale * zoom
         };
-        // Units of the canvas per pixel in the image with the letters.
-        let unit = text.font_size / f32::from(glyph_size);
-        let alignment = text.alignment.factors();
-        let top = element.max.y - (size.y - layout.size.y) * alignment.y;
-        let color = text.color.to_bytes();
+        let effect_color = |color: Color| color.with_alpha(color.a * text.color.a).to_bytes();
+        let outline = effects.outline;
+        let width = outline.map_or(0.0, |(_, width)| width);
+        let shadow = effects.shadow;
+        let shadow = shadow.map(|(color, distance)| (distance, width, Some(effect_color(color))));
+        let outline = outline.map(|(color, width)| (Vec2::ZERO, width, Some(effect_color(color))));
+        let passes = shadow.into_iter().chain(outline);
+        for (offset, spread, color) in passes.chain([(Vec2::ZERO, 0.0, None)]) {
+            let pass = TextPass {
+                placed: &placed,
+                offset,
+                spread,
+                color,
+                text_color: text.color.to_bytes(),
+                scale,
+                zoom,
+            };
+            self.letters(&pass, element, clip);
+        }
+
+        if let Some(field) = field
+            && let Some(caret) = field.caret
+        {
+            let [bottom, top] = placed.caret(caret);
+            let half = vec2(field.caret_width / 2.0, 0.0);
+            let piece = self.plain(bottom - half, top + half);
+            let color = field.caret_color.to_bytes();
+            self.quad(element.matrix, piece.corners(), color, clip);
+        }
+    }
+
+    fn letters(&mut self, pass: &TextPass<'_>, element: &Element, clip: &Clip) {
+        let layout = &pass.placed.layout;
         for glyph in &layout.glyphs {
-            let Some(image) = self.text.glyph(font, glyph.id, glyph_size) else {
+            let font = &layout.fonts[usize::from(glyph.font)];
+            let spread = pass.spread + glyph.style.spread() * glyph.size;
+            let mut pixels = glyph.size * pass.zoom;
+            if spread > 0.0 {
+                // Thick lines around large letters do not need all of their pixels.
+                pixels = pixels.min(ui::MAX_SPREAD * glyph.size / spread);
+            }
+            let glyph_size = if self.overlay.is_some() {
+                ui::glyph_size(pixels)
+            } else {
+                ui::glyph_size_in_world(pixels)
+            };
+            // Units of the canvas per pixel in the image with the letters.
+            let unit = glyph.size / f32::from(glyph_size);
+            let Some(image) = self.text.glyph(font, glyph.id, glyph_size, spread / unit) else {
                 continue;
             };
-            let offset = layout.line_offset(glyph.line, size.x, alignment.x);
-            let left = element.min.x + offset + glyph.position.x;
-            let corner = vec2(left, top - glyph.position.y)
-                + vec2(image.offset.x, -image.offset.y - image.size.y) * unit;
+            let offset = pass.placed.line_offset(glyph.line);
+            let place = pass.placed.origin
+                + pass.offset
+                + vec2(offset + glyph.position.x, -glyph.position.y);
+            let corner = place + vec2(image.offset.x, -image.offset.y - image.size.y) * unit;
             let side = self.text.image_side();
             let (uv_min, uv_max) = (image.min / side, (image.min + image.size) / side);
             let mut piece = Piece {
@@ -550,32 +674,103 @@ impl<'a> Painter<'a> {
             if self.overlay.is_some() {
                 // Letters are sharp only if their pixels are those of the screen.
                 let position = element.matrix.transform_point3(corner.extend(0.0));
-                let moved = (position.round() - position) / scale.max(1e-6);
+                let moved = (position.round() - position) / pass.scale.max(1e-6);
                 let is_upright = element.matrix.x_axis.y == 0.0 && element.matrix.x_axis.x > 0.0;
                 if is_upright {
                     piece.min += moved.truncate();
                     piece.max += moved.truncate();
                 }
             }
-            self.piece(element.matrix, &piece, color, clip);
+            let color = match (pass.color, glyph.color) {
+                (Some(color), _) => color,
+                (None, Some([red, green, blue, alpha])) => {
+                    let alpha = u16::from(alpha) * u16::from(pass.text_color[3]) / 255;
+                    [red, green, blue, alpha as u8]
+                }
+                (None, None) => pass.text_color,
+            };
+            let slant = glyph.style.slant();
+            let corners = piece.corners().map(|(corner, uv)| {
+                let moved = (corner.y - place.y) * slant;
+                (corner + vec2(moved, 0.0), uv)
+            });
+            self.quad(element.matrix, corners, color, clip);
         }
     }
 
-    fn piece(&mut self, matrix: Mat4, piece: &Piece, color: [u8; 4], clip: &[Vec4]) {
-        if piece.min.x >= piece.max.x || piece.min.y >= piece.max.y {
+    /// Four corners with their places in the texture.
+    fn quad(&mut self, matrix: Mat4, corners: [(Vec2, Vec2); 4], color: [u8; 4], clip: &Clip) {
+        if corners[0].0.x >= corners[2].0.x || corners[0].0.y >= corners[2].0.y {
             return;
         }
-        let corners = piece
-            .corners()
-            .map(|(corner, uv)| (matrix.transform_point3(corner.extend(0.0)), uv));
-        let polygon = clipped(&corners, clip);
+        let corners = corners.map(|(corner, uv)| (matrix.transform_point3(corner.extend(0.0)), uv));
+        let polygon = clipped(&corners, &clip.planes);
         if polygon.len() < 3 {
             return;
         }
+        if clip.fades.is_empty() && self.mask.is_none() {
+            self.polygon(&polygon, color, &[], None);
+            return;
+        }
+        // The opacity changes evenly only in parts that are completely on one side.
+        let mut polygons = vec![polygon.into_owned()];
+        for fade in &clip.fades {
+            let opaque = *fade - Vec4::W;
+            polygons = polygons
+                .iter()
+                .flat_map(|polygon| [opaque, -opaque].map(|p| clipped(polygon, &[p]).into_owned()))
+                .filter(|polygon| polygon.len() >= 3)
+                .collect();
+        }
+        let Some(mask) = self.mask.clone() else {
+            for polygon in &polygons {
+                self.polygon(polygon, color, &clip.fades, None);
+            }
+            return;
+        };
+        let rows = [mask.inverse.row(0), mask.inverse.row(1)];
+        for piece in &mask.pieces {
+            let (min, max) = (piece.min, piece.max);
+            if min.x >= max.x || min.y >= max.y {
+                continue;
+            }
+            let planes = [
+                rows[0] - Vec4::W * min.x,
+                Vec4::W * max.x - rows[0],
+                rows[1] - Vec4::W * min.y,
+                Vec4::W * max.y - rows[1],
+            ];
+            for polygon in &polygons {
+                let polygon = clipped(polygon, &planes);
+                if polygon.len() >= 3 {
+                    self.polygon(&polygon, color, &clip.fades, Some((&mask, piece)));
+                }
+            }
+        }
+    }
+
+    fn polygon(
+        &mut self,
+        polygon: &[Corner],
+        color: [u8; 4],
+        fades: &[Vec4],
+        mask: Option<(&ImageMask, &Piece)>,
+    ) {
         let first = self.vertices.len() as u32;
         let overlay = self.overlay;
-        self.vertices
-            .extend(polygon.iter().map(|(position, uv)| SpriteVertex {
+        self.vertices.extend(polygon.iter().map(|(position, uv)| {
+            let opacity = fades
+                .iter()
+                .map(|fade| fade.dot(position.extend(1.0)).clamp(0.0, 1.0))
+                .product::<f32>();
+            let [red, green, blue, alpha] = color;
+            let mask_uv = mask.map_or(Vec2::splat(-1.0), |(mask, piece)| {
+                let place = mask.inverse.transform_point3(*position).truncate();
+                let share = (place - piece.min) / (piece.max - piece.min);
+                let [left, top, right, bottom] = piece.uv;
+                vec2(left, bottom) + share * vec2(right - left, top - bottom)
+            });
+            SpriteVertex {
                 position: match overlay {
                     Some(screen) => vec3(
                         position.x / screen.x * 2.0 - 1.0,
@@ -585,12 +780,70 @@ impl<'a> Painter<'a> {
                     None => *position,
                 },
                 uv: *uv,
-                color,
-            }));
+                color: [red, green, blue, (f32::from(alpha) * opacity).round() as u8],
+                mask_uv,
+            }
+        }));
         for index in 2..polygon.len() as u32 {
             self.indices
                 .extend([first, first + index - 1, first + index]);
         }
+    }
+}
+
+/// What is drawn behind an image or a text.
+struct Effects {
+    /// The color, and how far it is moved.
+    shadow: Option<(Color, Vec2)>,
+    /// The color and width.
+    outline: Option<(Color, f32)>,
+}
+
+impl Effects {
+    fn new(shadow: Option<&Shadow>, outline: Option<&Outline>) -> Self {
+        let shadow = shadow.filter(|shadow| shadow.effect_color.a > 0.0);
+        let outline = outline.filter(|line| line.effect_color.a > 0.0 && line.width > 0.0);
+        Self {
+            shadow: shadow.map(|shadow| (shadow.effect_color, shadow.effect_distance)),
+            outline: outline.map(|outline| (outline.effect_color, outline.width)),
+        }
+    }
+}
+
+/// Draws all letters of a text once.
+struct TextPass<'a> {
+    placed: &'a PlacedText,
+    offset: Vec2,
+    /// How much thicker the letters are on each side, in units.
+    spread: f32,
+    /// Instead of the colors of the letters.
+    color: Option<[u8; 4]>,
+    text_color: [u8; 4],
+    /// Pixels or units of the world per unit of the canvas.
+    scale: f32,
+    /// Pixels on the screen per unit of the canvas.
+    zoom: f32,
+}
+
+/// What an image with a sprite consists of.
+fn image_pieces(image: &Image, sprite: &SpriteView<'_>, element: &Element) -> Vec<Piece> {
+    let (mut min, mut max) = (element.min, element.max);
+    let can_keep = matches!(image.image_type, ImageType::Simple | ImageType::Filled);
+    if image.preserve_aspect && can_keep {
+        let original = Vec2::from(sprite.size());
+        let scale = (element.size() / original).min_element();
+        let margin = (element.size() - original * scale) / 2.0;
+        (min, max) = (min + margin, max - margin);
+    }
+    let unit = 100.0 / sprite.pixels_per_unit;
+    match image.image_type {
+        ImageType::Simple => vec![whole(sprite, min, max)],
+        ImageType::Filled => {
+            let piece = whole(sprite, min, max);
+            vec![filled(&piece, image.fill_direction, image.fill_amount)]
+        }
+        ImageType::Sliced => sliced(sprite, min, max, unit),
+        ImageType::Tiled => tiled(sprite, min, max, unit),
     }
 }
 
@@ -818,6 +1071,100 @@ mod tests {
         );
         assert_eq!(view.sprites.vertices[2].position, vec3(200.0, 100.0, 0.0));
         assert!(!view.sprites.batches[0].is_overlay);
+    }
+
+    fn canvas_with(scene: &mut Scene, component: &str, size: f32) -> crate::ObjectId {
+        let canvas = scene.create("Canvas", None);
+        scene.add_component(canvas, ui::CANVAS);
+        let id = scene.create("Element", Some(canvas));
+        scene.add_component(id, component);
+        scene.edit_component(id, |rect: &mut RectTransform| {
+            *rect = RectTransform::with_size(size, size);
+        });
+        id
+    }
+
+    #[test]
+    fn effects_are_drawn_behind_texts() {
+        let mut scene = scene();
+        let id = canvas_with(&mut scene, "engine.text", 80.0);
+        scene.edit_component(id, |text: &mut Text| text.text = "ab".to_owned());
+        assert_eq!(geometry(&scene).vertices.len(), 8);
+        scene.add_component(id, "engine.outline");
+        scene.add_component(id, "engine.shadow");
+        let result = geometry(&scene);
+        assert_eq!((result.vertices.len(), result.batches.len()), (24, 1));
+        let width = |first: usize| {
+            result.vertices[first + 1].position.x - result.vertices[first].position.x
+        };
+        // The line makes letters wider.
+        assert!(width(8) > width(16) && width(0) == width(8));
+        assert_eq!(result.vertices[8].color, [0, 0, 0, 255]);
+
+        scene.edit_component(id, |text: &mut Text| {
+            text.text = "<color=#ff000080>a</color>b".to_owned();
+        });
+        let vertices = geometry(&scene).vertices;
+        assert_eq!(vertices[16].color, [255, 0, 0, 128]);
+    }
+
+    #[test]
+    fn masks_have_the_shape_of_their_image() {
+        let mut scene = scene();
+        let mask = canvas_with(&mut scene, "engine.image", 50.0);
+        scene.add_component(mask, "engine.mask");
+        let inside = scene.create("Inside", Some(mask));
+        scene.add_component(inside, "engine.image");
+        // Without a sprite, the rectangle is enough.
+        let result = geometry(&scene);
+        assert_eq!(result.batches.len(), 1);
+        // It is cut off at the same place.
+        let max = |part: &[SpriteVertex]| {
+            let positions = part.iter().map(|vertex| vertex.position);
+            positions.reduce(Vec3::max).unwrap()
+        };
+        let (graphic, masked) = result.vertices.split_at(4);
+        assert!((max(graphic) - max(masked)).length() < 1e-3);
+
+        scene.edit_component(mask, |image: &mut Image| {
+            image.sprite = BuiltinSprite::Circle.into();
+        });
+        let result = geometry(&scene);
+        let [graphic, masked] = &result.batches[..] else {
+            panic!("{:?}", result.batches);
+        };
+        assert!(graphic.mask.is_none() && masked.mask.is_some());
+        // The mask is seen at the same place as the image itself.
+        assert_eq!(result.vertices[0].mask_uv, Vec2::splat(-1.0));
+        let (graphic, masked) = result.vertices.split_at(4);
+        for corner in graphic {
+            let is_same = |vertex: &&SpriteVertex| {
+                (vertex.position - corner.position).length() < 1e-3
+                    && (vertex.mask_uv - corner.uv).length() < 1e-3
+            };
+            assert!(masked.iter().any(|vertex| is_same(&vertex)));
+        }
+        scene.edit_component(mask, |mask: &mut Mask| mask.show_mask_graphic = false);
+        assert_eq!(geometry(&scene).batches.len(), 1);
+    }
+
+    #[test]
+    fn soft_masks_fade_at_their_edges() {
+        let mut scene = scene();
+        let mask = canvas_with(&mut scene, "engine.rect_mask_2d", 50.0);
+        scene.edit_component(mask, |mask: &mut ui::RectMask2D| {
+            mask.softness = vec2(10.0, 0.0);
+        });
+        let inside = scene.create("Inside", Some(mask));
+        scene.add_component(inside, "engine.image");
+        let vertices = geometry(&scene).vertices;
+        // Two edges and the middle.
+        assert_eq!(vertices.len(), 12);
+        for vertex in vertices {
+            let x = vertex.position.x.abs() * 100.0;
+            let expected = if x > 20.0 { 0 } else { 255 };
+            assert_eq!(vertex.color[3], expected, "{x}");
+        }
     }
 
     #[test]

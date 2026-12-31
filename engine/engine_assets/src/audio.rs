@@ -1,7 +1,7 @@
 //! Sounds: files that are decoded when they are used for the first time.
 
 use std::{
-    fs::File,
+    io::Cursor,
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -9,6 +9,7 @@ use std::{
     },
 };
 
+use engine_project::storage;
 use symphonia::core::{
     codecs::audio::AudioDecoderOptions,
     errors::Error,
@@ -32,8 +33,8 @@ pub struct AudioData {
 impl AudioData {
     /// Reads a whole file.
     fn read(path: &Path) -> Result<Self, String> {
-        let file = File::open(path).map_err(|error| error.to_string())?;
-        let stream = MediaSourceStream::new(Box::new(file), Default::default());
+        let file = storage::read(path).map_err(|error| error.to_string())?;
+        let stream = MediaSourceStream::new(Box::new(Cursor::new(file)), Default::default());
         let mut hint = Hint::new();
         if let Some(extension) = path.extension() {
             hint.with_extension(&extension.to_string_lossy());

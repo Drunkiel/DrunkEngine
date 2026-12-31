@@ -1,8 +1,8 @@
-use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use bevy_ecs::{archetype::ArchetypeId, change_detection::Tick, entity::hash_map::EntityHashMap};
 
-use engine_project::{ProjectError, write_json};
+use engine_project::{ProjectError, storage, write_json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -65,7 +65,7 @@ impl SceneFile {
     }
 
     pub fn read(path: &Path) -> Result<Self, ProjectError> {
-        let text = fs::read_to_string(path).map_err(|source| ProjectError::Io {
+        let text = storage::read_to_string(path).map_err(|source| ProjectError::Io {
             path: path.to_owned(),
             source,
         })?;

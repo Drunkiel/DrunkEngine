@@ -8,7 +8,7 @@ use engine_scene::{
 };
 use rapier3d::{dynamics::RigidBody, math::Pose};
 
-use crate::physics::Physics;
+use crate::{physics::Physics, root_motion::Movement};
 
 /// Makes the functions of 3D physics components known to scripts.
 pub fn register_functions(registry: &mut ComponentRegistry) {
@@ -162,6 +162,38 @@ fn move_rotation(world: &mut World, entity: Entity, rotation: Quat) {
         rotation: rotation.normalize(),
         ..pose
     });
+}
+
+/// Returns `false` if the object has no Rigidbody.
+pub(crate) fn apply_movement(world: &mut World, entity: Entity, movement: &Movement) -> bool {
+    let is_turning = movement.rotation != Quat::IDENTITY;
+    let mut is_dynamic = false;
+    let mut exists = false;
+    edit(world, entity, |body, _| {
+        exists = true;
+        is_dynamic = body.is_dynamic();
+        if is_dynamic && let Some(mut velocity) = movement.velocity() {
+            if !movement.moves_height {
+                velocity.y = body.linvel().y;
+            }
+            // Those that stand still may sleep.
+            if velocity != body.linvel() {
+                body.set_linvel(velocity, true);
+            }
+        }
+    });
+    if exists && (is_turning || (!is_dynamic && movement.position != Vec3::ZERO)) {
+        move_body(world, entity, |pose| Pose {
+            translation: if is_dynamic {
+                pose.translation
+            } else {
+                pose.translation + movement.position
+            },
+            rotation: (movement.rotation * pose.rotation).normalize(),
+            ..pose
+        });
+    }
+    exists
 }
 
 /// Kinematic bodies arrive at the end of the next step and push others out of the

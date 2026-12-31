@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 use crate::{
     animators::ScriptDefaults,
     pose::{Mask, Other, Pose, Values},
+    prepare::Prepared,
+    root::RootTrack,
 };
 
 const TRANSFORM: &str = "engine.transform";
@@ -82,6 +84,8 @@ pub struct Binding {
 /// A clip whose tracks know their slots.
 pub struct BoundClip {
     pub asset: Arc<ClipAsset>,
+    /// How the clip moves the whole object.
+    pub root: Option<Arc<RootTrack>>,
     /// Curves and their slots.
     curves: Vec<(usize, usize)>,
     /// The curves for the three angles, the angles without them, and the slot.
@@ -117,8 +121,10 @@ impl Binding {
 
     /// Adds slots for what the clip changes. Tracks of objects and components that do not
     /// exist are left out.
-    pub fn bind(&mut self, world: &World, asset: Arc<ClipAsset>) -> BoundClip {
+    pub fn bind(&mut self, world: &World, clip: Prepared) -> BoundClip {
+        let Prepared { asset, root } = clip;
         let mut bound = BoundClip {
+            root,
             curves: Vec::new(),
             angles: Vec::new(),
             others: Vec::new(),
@@ -158,9 +164,7 @@ impl Binding {
             }
         }
         for (index, track) in clip.bones.iter().enumerate() {
-            let entity = find_below(world, self.root, &track.path)
-                .or_else(|| find_by_name(world, self.root, &track.path));
-            let Some(entity) = entity else {
+            let Some(entity) = find_object(world, self.root, &track.path) else {
                 continue;
             };
             let Some(transform) = world.get::<Transform>(entity).copied() else {
@@ -551,6 +555,11 @@ fn path_value<'a>(value: &'a dyn Reflect, path: &ParsedPath) -> Option<&'a dyn P
 
 fn axis_index(axis: &str) -> Option<usize> {
     ["x", "y", "z"].iter().position(|name| *name == axis)
+}
+
+/// The object at a path, or one with the same name.
+pub fn find_object(world: &World, root: Entity, path: &str) -> Option<Entity> {
+    find_below(world, root, path).or_else(|| find_by_name(world, root, path))
 }
 
 /// The first object below `root` with the last name of the path. For clips of models whose

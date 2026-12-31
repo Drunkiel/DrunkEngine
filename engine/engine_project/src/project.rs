@@ -5,7 +5,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ProjectError, ProjectSettings, files, sections::PlayerSettings};
+use crate::{ProjectError, ProjectSettings, files, sections::PlayerSettings, storage};
 
 const PROJECT_FILE: &str = "project.json";
 const ASSETS_FOLDER: &str = "Assets";
@@ -70,10 +70,14 @@ impl Project {
                 supported: FORMAT_VERSION,
             });
         }
+        let path = root.to_owned();
         // Absolute, so that it can be stored in the list of recent projects.
-        let root = root
-            .canonicalize()
-            .map_err(|source| files::io_error(root, source))?;
+        let root = if storage::is_packed(root) {
+            root.to_owned()
+        } else {
+            let root = root.canonicalize();
+            root.map_err(|source| files::io_error(&path, source))?
+        };
         Ok(Self::new(root, file.name))
     }
 
@@ -84,6 +88,16 @@ impl Project {
     /// Where scenes and all other files of the game are. It may not exist.
     pub fn assets_folder(&self) -> PathBuf {
         self.root.join(ASSETS_FOLDER)
+    }
+
+    /// How [`BuildScene`](crate::sections::BuildScene) refers to a scene. `None` if it is not
+    /// below `Assets`.
+    pub fn scene_name(&self, path: &Path) -> Option<String> {
+        let path = path.strip_prefix(self.assets_folder()).ok()?;
+        let parts = path
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy());
+        Some(parts.collect::<Vec<_>>().join("/"))
     }
 
     pub fn name(&self) -> &str {

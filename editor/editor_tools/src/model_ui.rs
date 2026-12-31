@@ -1,13 +1,13 @@
 //! Import settings of models in the Inspector, and the materials of objects with meshes.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
-use egui::{ScrollArea, Ui};
+use egui::{ComboBox, PopupCloseBehavior, ScrollArea, Ui};
 use engine_editor::{
     EditorContext, SceneEditor,
     engine_assets::{
         AssetId, IMPORT_MODEL, ModelAsset, ModelData, ModelNormals, ModelSettings, PresetData,
-        animation::ClipReference,
+        animation::{AnimationType, ClipReference, RootSettings},
     },
     engine_scene::{
         ObjectId,
@@ -20,7 +20,7 @@ use engine_editor::{
 };
 
 use crate::{
-    ANIMATION_ID, asset_fields,
+    ANIMATION_ID, AVATAR_ID, asset_fields,
     preset_ui::{self, Choice},
     preview::{self, Preview},
     reflect_ui::{self, Mixed},
@@ -40,6 +40,11 @@ pub struct ModelInspector {
 const NORMALS: [(ModelNormals, &str); 2] = [
     (ModelNormals::Import, "Import"),
     (ModelNormals::Calculate, "Calculate"),
+];
+
+const TYPES: [(AnimationType, &str); 2] = [
+    (AnimationType::Generic, "Generic"),
+    (AnimationType::Humanoid, "Humanoid"),
 ];
 
 impl ModelInspector {
@@ -88,6 +93,9 @@ impl ModelInspector {
                 return;
             }
         };
+        if data.nodes.len() > 1 {
+            self.rig(ui, ctx, model, data, assets);
+        }
         if !data.clips.is_empty() {
             self.clips(ui, ctx, model.id, data);
         }
@@ -135,6 +143,58 @@ impl ModelInspector {
         statistics(ui, data);
     }
 
+    /// Whether the bones are those of a person, so that animations fit other persons.
+    fn rig(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &mut EditorContext<'_>,
+        model: &ModelAsset,
+        data: &ModelData,
+        assets: &AssetLibrary,
+    ) {
+        theme::group_title(ui, "Rig");
+        let settings = &mut self.settings;
+        choice(ui, "Animation Type", &mut settings.animation_type, &TYPES);
+        if settings.animation_type == AnimationType::Generic {
+            root_node(ui, &mut settings.root_node, data);
+            return;
+        }
+        let source = settings.avatar.source;
+        theme::property(ui, "Avatar From", |ui| {
+            let chosen = asset_fields::model_field_or(ui, assets, source, false, "This Model");
+            if let Some(chosen) = chosen.filter(|chosen| *chosen != model.id) {
+                settings.avatar.source = chosen;
+            }
+        });
+        let avatar = match assets.model(source) {
+            Some(other) if other.settings.animation_type != AnimationType::Humanoid => {
+                let text = format!("`{}` is not a Humanoid.", other.name);
+                theme::note(ui, icons::INSPECTOR, theme::WARNING, &text);
+                return;
+            }
+            Some(other) => other.own_avatar(),
+            None => model.own_avatar(),
+        };
+        match avatar {
+            Some(Ok(avatar)) => {
+                let count = avatar.bones.iter().flatten().count();
+                ui.weak(format!("A person with {count} bones."));
+            }
+            Some(Err(missing)) => {
+                let text = format!("Not a person: {missing}.");
+                theme::note(ui, icons::INSPECTOR, theme::WARNING, &text);
+            }
+            None => {}
+        }
+        if source == 0 {
+            let button = ui.button("Configure Avatar…");
+            let hint = "Shows the bones that were found, and lets you choose others";
+            if button.on_hover_text(hint).clicked() {
+                ctx.open_window(AVATAR_ID);
+            }
+        }
+    }
+
     /// The animations, and which of them start again at their end.
     fn clips(
         &mut self,
@@ -144,7 +204,11 @@ impl ModelInspector {
         data: &ModelData,
     ) {
         theme::group_title(ui, "Animations");
-        let looped = &mut self.settings.looped_clips;
+        let settings = &mut self.settings;
+        let has_root =
+            settings.animation_type == AnimationType::Humanoid || !settings.root_node.is_empty();
+        let roots = &mut settings.root_motion;
+        let looped = &mut settings.looped_clips;
         for clip in &data.clips {
             let name = &clip.asset.name;
             ui.push_id(clip.id, |ui| {
@@ -163,6 +227,9 @@ impl ModelInspector {
                     }
                     ui.weak(format!("{:.2} s", clip.asset.length));
                 });
+                if has_root {
+                    root_motion(ui, name, roots);
+                }
             });
         }
         ui.weak("Open the model in the Project window with the arrow to drag its animations.");
@@ -179,6 +246,9 @@ impl ModelInspector {
                     self.settings = ModelSettings {
                         materials: std::mem::take(&mut self.settings.materials),
                         looped_clips: std::mem::take(&mut self.settings.looped_clips),
+                        root_node: std::mem::take(&mut self.settings.root_node),
+                        avatar: std::mem::take(&mut self.settings.avatar),
+                        root_motion: std::mem::take(&mut self.settings.root_motion),
                         ..settings
                     };
                 }
@@ -189,6 +259,9 @@ impl ModelInspector {
         let settings = ModelSettings {
             materials: Default::default(),
             looped_clips: Default::default(),
+            root_node: Default::default(),
+            avatar: Default::default(),
+            root_motion: Default::default(),
             ..self.settings.clone()
         };
         let values = serde_json::to_value(settings).unwrap_or_default();
@@ -216,6 +289,88 @@ impl ModelInspector {
                 }
             });
         });
+    }
+}
+
+/// The object whose movement moves the whole character.
+fn root_node(ui: &mut Ui, name: &mut String, data: &ModelData) {
+    let text = if name.is_empty() { "None" } else { &**name };
+    let mut chosen = None;
+    theme::property(ui, "Root Node", |ui| {
+        let icon = (icons::BONES, kind::THREE_D);
+        let response = asset_fields::picker_button(ui, icon, text, |ui, search| {
+            if theme::menu_item(ui, "None", name.is_empty()).clicked() {
+                chosen = Some(String::new());
+                ui.close();
+            }
+            ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for node in data.nodes.iter().filter(|node| node.mesh.is_none()) {
+                    if node.name.to_lowercase().contains(search)
+                        && theme::menu_item(ui, &node.name, node.name == *name).clicked()
+                    {
+                        chosen = Some(node.name.clone());
+                        ui.close();
+                    }
+                }
+            });
+        });
+        response.on_hover_text("Its movement can move the whole character, see Root Motion");
+    });
+    if let Some(chosen) = chosen {
+        *name = chosen;
+    }
+}
+
+/// What the clip does with the movement of the whole character.
+fn root_motion(ui: &mut Ui, clip: &str, roots: &mut BTreeMap<String, RootSettings>) {
+    let old = roots.get(clip).copied().unwrap_or_default();
+    let mut new = old;
+    let kept: Vec<_> = [
+        (old.keep_rotation, "Rotation"),
+        (old.keep_height, "Height"),
+        (old.keep_position, "Position"),
+    ]
+    .into_iter()
+    .filter_map(|(is_kept, name)| is_kept.then_some(name))
+    .collect();
+    let text = if kept.is_empty() {
+        "Nothing".to_owned()
+    } else {
+        kept.join(", ")
+    };
+    theme::property(ui, "    Keep in Pose", |ui| {
+        let list = ComboBox::from_id_salt("root motion")
+            .selected_text(text)
+            .width(ui.available_width())
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+        let list = list.show_ui(ui, |ui| {
+            for (value, label, hint) in [
+                (
+                    &mut new.keep_rotation,
+                    "Rotation",
+                    "Otherwise turns of the hips turn the object",
+                ),
+                (
+                    &mut new.keep_height,
+                    "Height",
+                    "Otherwise the hips move the object up and down, as in a climb",
+                ),
+                (
+                    &mut new.keep_position,
+                    "Position",
+                    "Otherwise steps move the object over the ground",
+                ),
+            ] {
+                theme::checkbox(ui, value, label, false).on_hover_text(hint);
+            }
+        });
+        let hint = "Movements of the hips that are only seen. The others are root motion";
+        list.response.on_hover_text(hint);
+    });
+    if new == RootSettings::default() {
+        roots.remove(clip);
+    } else if new != old {
+        roots.insert(clip.to_owned(), new);
     }
 }
 

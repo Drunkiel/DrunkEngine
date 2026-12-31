@@ -19,6 +19,7 @@ use crate::{
     },
     audio::AudioClipReference,
     components::Color,
+    ik::LayerMask,
 };
 
 /// Types that can be passed to and from another language.
@@ -58,6 +59,8 @@ pub enum ValueType {
     Controller,
     /// The id of a sound as a `u64`, or 0.
     AudioClip,
+    /// A set of layers as an `i32`, one bit for each.
+    LayerMask,
 }
 
 /// A value that can be passed to and from another language.
@@ -217,6 +220,18 @@ assets! {
     AudioClipReference: AudioClip,
 }
 
+impl InteropValue for LayerMask {
+    const TYPE: ValueType = ValueType::LayerMask;
+
+    fn write(&self, bytes: &mut Vec<u8>) {
+        self.0.write(bytes);
+    }
+
+    fn read(bytes: &mut &[u8]) -> Option<Self> {
+        i32::read(bytes).map(Self)
+    }
+}
+
 structs! { Vec2 { x, y }, Vec3 { x, y, z }, Color { r, g, b, a } }
 
 /// Calls a macro with every type that a field can have besides enums.
@@ -225,7 +240,7 @@ macro_rules! for_each_type {
         $macro!(
             bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 String Vec2 Vec3 Color ObjectReference
             SpriteReference FontReference InputActionsReference MeshReference MaterialReference
-            ImageReference ControllerReference AudioClipReference
+            ImageReference ControllerReference AudioClipReference LayerMask
         )
     };
 }

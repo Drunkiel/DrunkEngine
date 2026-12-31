@@ -9,6 +9,7 @@ use egui::{
 use engine_editor::{
     EditorContext, EditorWindow, PlayState,
     engine_assets::InputActionsAsset,
+    engine_game::key_name,
     engine_input::{
         Action, ActionAsset, ActionKind, ActionMap, Binding, CompositeKind, ControlKind,
         DeviceLayout, INTERACTIONS, PROCESSORS, Parameterized, Template, display_name, key_number,
@@ -22,7 +23,7 @@ use engine_editor::{
     },
 };
 
-use crate::{asset_fields::picker_button, game_view::key_name, reflect_ui};
+use crate::{asset_fields::picker_button, reflect_ui};
 
 /// How often gamepads are read while the user chooses a control.
 const LISTEN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);

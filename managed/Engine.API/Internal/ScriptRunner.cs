@@ -91,6 +91,36 @@ internal static class ScriptRunner
         Time.deltaTime = deltaTime;
     }
 
+    /// <summary>Calls OnAnimatorMove or OnAnimatorIK on objects whose Animator has just made
+    /// its pose.</summary>
+    internal static void SendAnimatorMessages(ReadOnlySpan<ulong> ids, bool isIK)
+    {
+        foreach (ulong id in ids)
+        {
+            // Earlier ones can have removed it.
+            if (!Native.Exists(id) || ObjectTable.Get(id) is not { } target)
+            {
+                continue;
+            }
+            foreach (MonoBehaviour script in target.Scripts.ToArray())
+            {
+                if (script.IsDestroyed || script.State is not { IsActive: true, IsStarted: true } state)
+                {
+                    continue;
+                }
+                if (isIK && state.AnimatorIK is { } method)
+                {
+                    // The bones belong to the first layer.
+                    Guard(() => method(0));
+                }
+                else if (!isIK && state.AnimatorMove is { } move)
+                {
+                    Guard(move);
+                }
+            }
+        }
+    }
+
     internal static void Update()
     {
         ForEachRunning(state => state.Update);
@@ -126,6 +156,22 @@ internal static class ScriptRunner
             EndScript(script);
         }
         Clear();
+    }
+
+    /// <summary>Ends all scripts, because another scene is about to be opened. Objects of the
+    /// new one can have the same ids.</summary>
+    internal static void LeaveScene()
+    {
+        foreach (MonoBehaviour script in scripts.ToArray())
+        {
+            EndScript(script);
+        }
+        scripts.Clear();
+        destroyQueue.Clear();
+        knownRevision = null;
+        ObjectTable.Clear();
+        PlayerInputs.Clear();
+        UiDispatcher.Clear();
     }
 
     /// <summary>Forgets everything that belongs to the game.</summary>

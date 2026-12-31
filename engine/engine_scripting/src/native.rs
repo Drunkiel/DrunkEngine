@@ -15,7 +15,7 @@ use engine_animation::{Animators, StateChange, StateInfo};
 use engine_audio::{Audio, MixerValue};
 use engine_input::{GamepadState, InputSystem, axis_value, display_name};
 use engine_physics::{Physics, Physics2D, QueryOptions, QueryOptions2D, QueryShape2D, RayHit};
-use engine_project::sections::InputAxis;
+use engine_project::sections::{BuildScene, InputAxis};
 use engine_scene::{
     GameObject, ObjectId, Scene,
     assets::{
@@ -32,13 +32,20 @@ use engine_scene::{
     meshes::{materials_of, set_material},
     models,
     templates::ObjectTemplate,
-    ui::{Button, EventArgument, EventCalls, Slider, Toggle, events::UiState},
+    ui::{
+        Button, Dropdown, EventArgument, EventCalls, InputField, Scrollbar, Slider, Toggle,
+        events::UiState,
+    },
 };
 use serde_json::{Map, Value, json};
 
-use crate::Application;
+use crate::{ActiveScene, Application};
 
 thread_local! {
+    static SCENES: RefCell<Vec<BuildScene>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_SCENE: RefCell<ActiveScene> = RefCell::default();
+    static SCENE_REQUEST: Cell<Option<usize>> = const { Cell::new(None) };
+    static QUIT_REQUEST: Cell<bool> = const { Cell::new(false) };
     static SCENE: Cell<*mut Scene> = const { Cell::new(ptr::null_mut()) };
     static RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static RETURNED_TEXT: RefCell<String> = const { RefCell::new(String::new()) };
@@ -71,6 +78,24 @@ pub fn set_axes(new: &[InputAxis]) {
             *axes = new.to_vec();
         }
     });
+}
+
+/// Sets the scenes for `SceneManager`.
+pub fn set_scenes(new: &[BuildScene], active: ActiveScene) {
+    SCENES.with_borrow_mut(|scenes| {
+        if scenes != new {
+            *scenes = new.to_vec();
+        }
+    });
+    ACTIVE_SCENE.set(active);
+}
+
+pub fn take_scene_request() -> Option<usize> {
+    SCENE_REQUEST.take()
+}
+
+pub fn take_quit_request() -> bool {
+    QUIT_REQUEST.take()
 }
 
 pub fn set_application(new: &Application) {
@@ -1138,14 +1163,22 @@ native_functions! {
         })
     }
 
-    /// The methods that a button, slider or toggle calls, as JSON.
-    fn get_event_calls(id: u64) -> i32 {
+    /// The methods that a control calls, as JSON. `event` is 1 for the end of writing in an
+    /// input field, and otherwise 0.
+    fn get_event_calls(id: u64, event: i32) -> i32 {
         with_scene(-1, |scene| {
             let id = ObjectId::from_raw(id);
             let button = scene.component::<Button>(id).map(|button| &button.on_click);
             let slider = scene.component::<Slider>(id).map(|slider| &slider.on_value_changed);
             let toggle = scene.component::<Toggle>(id).map(|toggle| &toggle.on_value_changed);
-            match button.or(slider).or(toggle) {
+            let bar = scene.component::<Scrollbar>(id).map(|bar| &bar.on_value_changed);
+            let field = scene.component::<InputField>(id).map(|field| match event {
+                0 => &field.on_value_changed,
+                _ => &field.on_end_edit,
+            });
+            let dropdown = scene.component::<Dropdown>(id).map(|d| &d.on_value_changed);
+            let calls = button.or(slider).or(toggle).or(bar).or(field).or(dropdown);
+            match calls {
                 Some(calls) => keep(event_calls(calls).to_string().into_bytes()),
                 None => -1,
             }
@@ -1168,6 +1201,31 @@ native_functions! {
         });
     }
 
+    /// The input field in which the player writes, or 0.
+    fn get_edited() -> u64 {
+        with_scene(0, |scene| {
+            let state = scene.world().get_resource::<UiState>();
+            state.and_then(UiState::edited).map_or(0, ObjectId::raw)
+        })
+    }
+
+    /// Begins to edit a field, or ends that for 0.
+    fn set_edited(id: u64) {
+        with_scene((), |scene| {
+            if let Some(mut state) = scene.world_mut().get_resource_mut::<UiState>() {
+                state.edit(optional(id));
+            }
+        });
+    }
+
+    /// The text of an input field.
+    fn get_input_text(id: u64) -> i32 {
+        with_scene(-1, |scene| {
+            let field = scene.component::<InputField>(ObjectId::from_raw(id));
+            field.map_or(-1, |field| keep(field.text.clone().into_bytes()))
+        })
+    }
+
     fn is_pointer_over_ui() -> i32 {
         with_scene(0, |scene| {
             let state = scene.world().get_resource::<UiState>();
@@ -1175,13 +1233,53 @@ native_functions! {
         })
     }
 
-    /// The name of the company for 0, or of the game for 1.
+    /// The name of the company for 0, of the game for 1, its version for 2. For 3 it is not
+    /// empty in the editor.
     fn get_application(part: i32) -> i32 {
         let name = APPLICATION.with_borrow(|application| match part {
             0 => application.company.clone(),
-            _ => application.product.clone(),
+            1 => application.product.clone(),
+            2 => application.version.clone(),
+            _ => (if application.is_editor { "editor" } else { "" }).to_owned(),
         });
         keep(name.into_bytes())
+    }
+
+    /// Ends the game after this frame.
+    fn quit() {
+        QUIT_REQUEST.set(true);
+    }
+
+    /// The number of scenes that can be opened.
+    fn scene_count() -> i32 {
+        SCENES.with_borrow(|scenes| length(scenes.len()))
+    }
+
+    /// The path of the scene at a place in the list, or of the open one for -1.
+    fn scene_path(place: i32) -> i32 {
+        let path = if place < 0 {
+            ACTIVE_SCENE.with_borrow(|active| active.path.clone())
+        } else {
+            SCENES.with_borrow(|scenes| {
+                let scene = scenes.get(index(place));
+                scene.map(|scene| scene.path.clone()).unwrap_or_default()
+            })
+        };
+        keep(path.into_bytes())
+    }
+
+    /// The place of the open scene in the list, or -1.
+    fn active_scene() -> i32 {
+        ACTIVE_SCENE.with_borrow(|active| active.index.map_or(-1, length))
+    }
+
+    /// Opens a scene after this frame. Returns whether there is one at this place.
+    fn load_scene(place: i32) -> i32 {
+        let is_known = SCENES.with_borrow(|scenes| index(place) < scenes.len());
+        if is_known {
+            SCENE_REQUEST.set(Some(index(place)));
+        }
+        i32::from(is_known)
     }
 }
 

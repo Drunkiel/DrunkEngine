@@ -111,6 +111,7 @@ internal enum UiMessageKind
     Cancel,
     Clicked,
     ValueChanged,
+    EndEdit,
 }
 
 /// <summary>Must match `UiMessage` in engine_scene/src/ui/events.rs.</summary>
@@ -231,11 +232,19 @@ internal unsafe struct NativeFunctions
     public delegate* unmanaged<ulong, int, int, AnimatorStateInfo*, void> GetStateInfo;
     public delegate* unmanaged<int, ulong, int, float, float> AudioValue;
     public delegate* unmanaged<byte*, int, int, int, float, float> MixerValue;
-    public delegate* unmanaged<ulong, int> GetEventCalls;
+    public delegate* unmanaged<ulong, int, int> GetEventCalls;
     public delegate* unmanaged<ulong> GetSelected;
     public delegate* unmanaged<ulong, void> SetSelected;
+    public delegate* unmanaged<ulong> GetEdited;
+    public delegate* unmanaged<ulong, void> SetEdited;
+    public delegate* unmanaged<ulong, int> GetInputText;
     public delegate* unmanaged<int> IsPointerOverUi;
     public delegate* unmanaged<int, int> GetApplication;
+    public delegate* unmanaged<void> Quit;
+    public delegate* unmanaged<int> SceneCount;
+    public delegate* unmanaged<int, int> ScenePath;
+    public delegate* unmanaged<int> ActiveScene;
+    public delegate* unmanaged<int, int> LoadScene;
 }
 
 /// <summary>Identifies a sprite of the project. No sprite if the texture is 0.</summary>
@@ -826,7 +835,7 @@ internal static unsafe class Native
     // User interfaces
 
     /// <summary>JSON, or null if the object is no button, slider or toggle.</summary>
-    internal static string? GetEventCalls(ulong id) => TakeText(functions.GetEventCalls(id));
+    internal static string? GetEventCalls(ulong id, int number) => TakeText(functions.GetEventCalls(id, number));
 
     internal static ulong Selected
     {
@@ -834,12 +843,34 @@ internal static unsafe class Native
         set => functions.SetSelected(value);
     }
 
+    /// <summary>The input field in which the player writes.</summary>
+    internal static ulong Edited
+    {
+        get => functions.GetEdited();
+        set => functions.SetEdited(value);
+    }
+
+    internal static string GetInputText(ulong id) => TakeText(functions.GetInputText(id)) ?? "";
+
     internal static bool IsPointerOverUi => functions.IsPointerOverUi() != 0;
 
     // Application
 
     internal static string CompanyName => TakeText(functions.GetApplication(0)) ?? "";
     internal static string ProductName => TakeText(functions.GetApplication(1)) ?? "";
+    internal static string Version => TakeText(functions.GetApplication(2)) ?? "";
+    internal static bool IsEditor => !string.IsNullOrEmpty(TakeText(functions.GetApplication(3)));
+    internal static void Quit() => functions.Quit();
+
+    // Scenes
+
+    internal static int SceneCount => functions.SceneCount();
+    internal static int ActiveScene => functions.ActiveScene();
+
+    /// <summary>That of the open scene for -1.</summary>
+    internal static string GetScenePath(int index) => TakeText(functions.ScenePath(index)) ?? "";
+
+    internal static bool LoadScene(int index) => functions.LoadScene(index) != 0;
 }
 
 /// <summary>Values for a call of a component function, one after the other.</summary>
